@@ -40,6 +40,7 @@ enum class FileStatusFilter(val label: String) {
 sealed interface VaultUiEvent {
     data class ShowMessage(val message: String) : VaultUiEvent
     data class LaunchAuthResolution(val pendingIntent: PendingIntent) : VaultUiEvent
+    data class LaunchLegacyConsent(val intent: Intent) : VaultUiEvent
     data class LaunchAccountPicker(val intent: Intent) : VaultUiEvent
     data class ShowOAuthSetupHelp(
         val statusCode: Int?,
@@ -187,73 +188,86 @@ class VaultViewModel(
         pendingAccountEmail = emailToUse
         viewModelScope.launch {
             _isConnectingAccount.value = true
-            when (val outcome = authHelper.requestAuthorization(activity, emailToUse)) {
-                is DriveAuthOutcome.Authorized -> completeDriveConnection(outcome.accessToken, emailToUse)
-                is DriveAuthOutcome.ResolutionRequired -> {
-                    _isConnectingAccount.value = false
-                    _events.emit(VaultUiEvent.LaunchAuthResolution(outcome.pendingIntent))
-                }
-                is DriveAuthOutcome.Failed -> {
-                    _isConnectingAccount.value = false
-                    if (outcome.needsOAuthConfig) {
-                        _events.emit(
-                            VaultUiEvent.ShowOAuthSetupHelp(
-                                statusCode = outcome.statusCode,
-                                message = outcome.message,
-                                packageName = activity?.packageName ?: "com.aistudio.drivevault.kqrvmx",
-                                sha1Fingerprint = authHelper.getSigningSha1Fingerprint(),
-                            ),
-                        )
-                    } else {
-                        _events.emit(VaultUiEvent.ShowMessage(outcome.message))
-                    }
-                }
-            }
+            handleAuthOutcome(authHelper.requestAuthorization(activity, emailToUse), activity, emailToUse)
         }
     }
 
     fun handleAuthActivityResult(resultCode: Int, data: Intent?, activity: Activity? = null) {
         viewModelScope.launch {
             _isConnectingAccount.value = true
-            when (val outcome = authHelper.extractResultFromIntent(resultCode, data, activity)) {
-                is DriveAuthOutcome.Authorized -> completeDriveConnection(outcome.accessToken, pendingAccountEmail)
-                is DriveAuthOutcome.ResolutionRequired -> {
-                    _isConnectingAccount.value = false
-                    _events.emit(VaultUiEvent.LaunchAuthResolution(outcome.pendingIntent))
-                }
-                is DriveAuthOutcome.Failed -> {
-                    _isConnectingAccount.value = false
-                    if (outcome.needsOAuthConfig) {
-                        _events.emit(
-                            VaultUiEvent.ShowOAuthSetupHelp(
-                                statusCode = outcome.statusCode,
-                                message = outcome.message,
-                                packageName = activity?.packageName ?: "com.aistudio.drivevault.kqrvmx",
-                                sha1Fingerprint = authHelper.getSigningSha1Fingerprint(),
-                            ),
-                        )
-                    } else {
-                        _events.emit(VaultUiEvent.ShowMessage(outcome.message))
-                    }
+            handleAuthOutcome(
+                authHelper.extractResultFromIntent(resultCode, data, activity),
+                activity,
+                pendingAccountEmail,
+            )
+        }
+    }
+
+    fun handleLegacyConsentResult(resultCode: Int, activity: Activity? = null) {
+        val email = pendingAccountEmail
+        if (resultCode != Activity.RESULT_OK || email.isNullOrBlank()) {
+            _isConnectingAccount.value = false
+            viewModelScope.launch {
+                _events.emit(VaultUiEvent.ShowMessage("Google Drive authorization was cancelled."))
+            }
+            return
+        }
+        viewModelScope.launch {
+            _isConnectingAccount.value = true
+            handleAuthOutcome(authHelper.requestTokenViaAuthUtil(email), activity, email)
+        }
+    }
+
+    private suspend fun handleAuthOutcome(
+        outcome: DriveAuthOutcome,
+        activity: Activity?,
+        emailToUse: String?,
+    ) {
+        when (outcome) {
+            is DriveAuthOutcome.Authorized -> completeDriveConnection(outcome.accessToken, emailToUse)
+            is DriveAuthOutcome.ResolutionRequired -> {
+                _isConnectingAccount.value = false
+                _events.emit(VaultUiEvent.LaunchAuthResolution(outcome.pendingIntent))
+            }
+            is DriveAuthOutcome.LegacyConsentRequired -> {
+                _isConnectingAccount.value = false
+                _events.emit(VaultUiEvent.LaunchLegacyConsent(outcome.intent))
+            }
+            is DriveAuthOutcome.Failed -> {
+                _isConnectingAccount.value = false
+                if (outcome.needsOAuthConfig) {
+                    _events.emit(
+                        VaultUiEvent.ShowOAuthSetupHelp(
+                            statusCode = outcome.statusCode,
+                            message = outcome.message,
+                            packageName = activity?.packageName ?: "com.aistudio.drivevault.kqrvmx",
+                            sha1Fingerprint = authHelper.getSigningSha1Fingerprint(),
+                        ),
+                    )
+                } else {
+                    _events.emit(VaultUiEvent.ShowMessage(outcome.message))
                 }
             }
         }
     }
 
     private suspend fun completeDriveConnection(accessToken: String, chosenEmail: String?) {
-        // Fetch profile and quota independently so one secondary endpoint hiccup never blocks sign-in
-        val userInfo = runCatching { driveClient.fetchUserInfo(accessToken) }.getOrNull()
+        // Primary call uses only drive.file scope — returns user profile AND Drive storage quota!
         val aboutResult = runCatching { driveClient.fetchAboutInfo(accessToken) }.getOrNull()
+        val userInfo = if (aboutResult?.first == null) {
+            runCatching { driveClient.fetchUserInfo(accessToken) }.getOrNull()
+        } else {
+            null
+        }
 
         val email = chosenEmail?.takeIf { it.contains("@") }
-            ?: userInfo?.email?.takeIf { it.isNotBlank() }
             ?: aboutResult?.first?.email?.takeIf { it.isNotBlank() }
+            ?: userInfo?.email?.takeIf { it.isNotBlank() }
             ?: "Google Drive Connected"
-        val name = userInfo?.name ?: aboutResult?.first?.name
-        val photoUrl = userInfo?.photoUrl ?: aboutResult?.first?.photoUrl
+        val name = aboutResult?.first?.name ?: userInfo?.name
+        val photoUrl = aboutResult?.first?.photoUrl ?: userInfo?.photoUrl
 
-        if (userInfo == null && aboutResult == null) {
-            // Token exists but Drive API call failed — surface real error cleanly
+        if (aboutResult == null && userInfo == null) {
             authHelper.clearCachedToken(accessToken)
             _isConnectingAccount.value = false
             _events.emit(
@@ -264,7 +278,6 @@ class VaultViewModel(
             return
         }
 
-        // If user switched to a different Gmail account, clear Drive folder cache
         val prevEmail = prefsRepo.getSnapshot().connectedEmail
         if (!prevEmail.isNullOrBlank() && prevEmail != email) {
             driveClient.clearFolderCache()

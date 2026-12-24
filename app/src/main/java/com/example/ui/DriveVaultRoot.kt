@@ -149,6 +149,13 @@ fun DriveVaultRoot(
         }
     }
 
+    // GoogleAuthUtil fallback consent launcher (handles devices where AuthorizationClient returns code 8)
+    val legacyConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        viewModel.handleLegacyConsentResult(result.resultCode, activity)
+    }
+
     val requestNotifications: () -> Unit = {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -176,6 +183,13 @@ fun DriveVaultRoot(
                         )
                     }.onFailure {
                         snackbarHostState.showSnackbar("Unable to launch Google Drive authorization.")
+                    }
+                }
+                is VaultUiEvent.LaunchLegacyConsent -> {
+                    runCatching {
+                        legacyConsentLauncher.launch(event.intent)
+                    }.onFailure {
+                        snackbarHostState.showSnackbar("Unable to launch Google Drive consent screen.")
                     }
                 }
                 is VaultUiEvent.LaunchAccountPicker -> {

@@ -53,4 +53,12 @@
     <string name="cd_notification_bell">Notification status</string>
     <string name="cd_google_account">Google Drive account avatar</string>
     <string name="cd_app_logo">DriveVault logo</string>
+
+    <!-- Mandatory Update Dialog -->
+    <string name="update_required_title">Update Required</string>
+    <string name="update_required_body">A newer version of DriveVault is available. Update now to continue using the app, or quit.</string>
+    <string name="update_required_conflict_tip">If Android shows \"package conflicts with an existing package\", uninstall the older DriveVault once, then install the new APK.</string>
+    <string name="update_action_now">Update Now</string>
+    <string name="update_action_quit">Quit</string>
+    <string name="cd_update_required">Mandatory app update icon</string>
 </resources>

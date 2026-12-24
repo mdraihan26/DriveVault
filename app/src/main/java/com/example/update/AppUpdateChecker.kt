@@ -80,8 +80,10 @@ class AppUpdateChecker {
     }
 
     private fun isNewerVersion(remote: String, current: String): Boolean {
-        val rParts = remote.split('.').map { it.toIntOrNull() ?: 0 }
-        val cParts = current.removePrefix("v").removePrefix("V").split('.').map { it.toIntOrNull() ?: 0 }
+        val rParts = remote.removePrefix("v").removePrefix("V").substringBefore('-').trim()
+            .split('.').map { it.toIntOrNull() ?: 0 }
+        val cParts = current.removePrefix("v").removePrefix("V").substringBefore('-').trim()
+            .split('.').map { it.toIntOrNull() ?: 0 }
         val maxLen = maxOf(rParts.size, cParts.size)
         for (i in 0 until maxLen) {
             val r = rParts.getOrElse(i) { 0 }

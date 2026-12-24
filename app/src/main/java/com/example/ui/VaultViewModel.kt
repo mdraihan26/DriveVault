@@ -126,6 +126,8 @@ class VaultViewModel(
     private val _isCheckingUpdate = MutableStateFlow(false)
     val isCheckingUpdate: StateFlow<Boolean> = _isCheckingUpdate.asStateFlow()
 
+    private var lastUpdateCheckMs: Long = 0L
+
     private var pendingAccountEmail: String? = null
 
     private val _events = MutableSharedFlow<VaultUiEvent>()
@@ -561,6 +563,14 @@ class VaultViewModel(
         }
     }
 
+    fun checkForUpdatesIfStale(minIntervalMs: Long = 5 * 60 * 1000L) {
+        if (BuildConfig.GITHUB_REPO.isBlank() || _availableUpdate.value != null) return
+        val now = System.currentTimeMillis()
+        if (now - lastUpdateCheckMs >= minIntervalMs) {
+            checkForUpdates(manual = false)
+        }
+    }
+
     fun checkForUpdates(manual: Boolean = true) {
         if (_isCheckingUpdate.value) return
         val repo = BuildConfig.GITHUB_REPO
@@ -578,6 +588,7 @@ class VaultViewModel(
         }
         viewModelScope.launch {
             _isCheckingUpdate.value = true
+            lastUpdateCheckMs = System.currentTimeMillis()
             val update = updateChecker.checkLatestRelease(repo, BuildConfig.VERSION_NAME)
             _availableUpdate.value = update
             _isCheckingUpdate.value = false

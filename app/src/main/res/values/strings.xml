@@ -1,0 +1,56 @@
+<resources>
+    <string name="app_name">DriveVault</string>
+
+    <!-- Notification Channels -->
+    <string name="notif_channel_progress_name">Backup Progress</string>
+    <string name="notif_channel_progress_desc">Live progress notifications while files upload to Google Drive.</string>
+    <string name="notif_channel_status_name">Backup Alerts</string>
+    <string name="notif_channel_status_desc">Completion summaries, schedule updates, and account alerts.</string>
+
+    <!-- Notification Copy -->
+    <string name="notif_action_cancel">Cancel</string>
+    <string name="notif_action_open">Open</string>
+    <string name="notif_title_scanning">Scanning storage folders…</string>
+    <string name="notif_title_backing_up">Backing up to Google Drive (%1$d/%2$d)</string>
+    <string name="notif_title_complete">Backup complete</string>
+    <string name="notif_title_partial">Backup finished with issues</string>
+    <string name="notif_title_failed">Backup failed</string>
+    <string name="notif_title_cancelled">Backup cancelled</string>
+    <string name="notif_title_auth_needed">Reconnect Google Drive</string>
+    <string name="notif_text_auth_needed">Tap to authorize DriveVault so automatic backups can continue.</string>
+    <string name="notif_text_complete_summary">%1$d uploaded • %2$d up to date (%3$s)</string>
+    <string name="notif_text_up_to_date">All %1$d files are already backed up in Google Drive.</string>
+    <string name="notif_test_title">DriveVault notifications ready</string>
+    <string name="notif_test_text">Live backup progress and completion alerts will appear right here.</string>
+
+    <!-- Navigation -->
+    <string name="nav_home">Home</string>
+    <string name="nav_folders">Folders</string>
+    <string name="nav_files">Files</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Home -->
+    <string name="hero_badge_auto_on">AUTO-BACKUP ON</string>
+    <string name="hero_badge_auto_off">MANUAL MODE</string>
+    <string name="hero_title">Your phone, safely in Drive</string>
+    <string name="hero_subtitle">Automatic all-file backup with live notifications.</string>
+    <string name="action_back_up_now">Back Up Now</string>
+    <string name="action_cancel_backup">Cancel</string>
+    <string name="action_connect_drive">Connect Google Drive</string>
+    <string name="action_add_folder">Add Storage Folder</string>
+    <string name="action_allow_notifications">Enable Notifications</string>
+
+    <!-- Accessibility -->
+    <string name="cd_hero_banner">Illustration of phone files syncing automatically to Google Drive cloud vault</string>
+    <string name="cd_empty_vault">Illustration of an open folder ready to add storage directories for backup</string>
+    <string name="cd_back_up_icon">Start backup</string>
+    <string name="cd_add_folder">Add internal storage folder</string>
+    <string name="cd_scan_folder">Rescan folder</string>
+    <string name="cd_remove_folder">Remove folder</string>
+    <string name="cd_open_in_drive">Open file in Google Drive</string>
+    <string name="cd_retry_upload">Retry uploading file</string>
+    <string name="cd_clear_search">Clear search query</string>
+    <string name="cd_notification_bell">Notification status</string>
+    <string name="cd_google_account">Google Drive account avatar</string>
+    <string name="cd_app_logo">DriveVault logo</string>
+</resources>

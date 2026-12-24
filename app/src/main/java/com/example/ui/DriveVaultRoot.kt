@@ -1,0 +1,453 @@
+package com.example.ui
+
+import android.Manifest
+import android.accounts.AccountManager
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.ContextWrapper
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CloudQueue
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
+import com.example.ui.theme.JetBrainsMono
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import com.example.R
+import com.example.ui.screens.FilesScreen
+import com.example.ui.screens.FoldersScreen
+import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.SettingsScreen
+import androidx.compose.material.icons.outlined.CreateNewFolder
+
+private enum class VaultTab(
+    val labelRes: Int,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector,
+    val testTag: String,
+) {
+    HOME(R.string.nav_home, Icons.Rounded.Home, Icons.Outlined.Home, "nav_home"),
+    FOLDERS(R.string.nav_folders, Icons.Rounded.Folder, Icons.Outlined.Folder, "nav_folders"),
+    FILES(R.string.nav_files, Icons.Rounded.CloudDone, Icons.Outlined.CloudQueue, "nav_files"),
+    SETTINGS(R.string.nav_settings, Icons.Rounded.Settings, Icons.Outlined.Settings, "nav_settings"),
+}
+
+@Composable
+fun DriveVaultRoot(
+    viewModel: VaultViewModel,
+) {
+    val context = LocalContext.current
+    val activity = remember(context) { context.findActivity() }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    var currentTab by rememberSaveable { mutableStateOf(VaultTab.HOME) }
+    var oauthHelpEvent by remember { mutableStateOf<VaultUiEvent.ShowOAuthSetupHelp?>(null) }
+
+    val prefs by viewModel.preferences.collectAsStateWithLifecycle()
+    val folders by viewModel.watchedFolders.collectAsStateWithLifecycle()
+    val filteredFiles by viewModel.filteredFiles.collectAsStateWithLifecycle()
+    val sessions by viewModel.sessionLogs.collectAsStateWithLifecycle()
+    val stats by viewModel.stats.collectAsStateWithLifecycle()
+    val activeProgress by viewModel.activeProgress.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val statusFilter by viewModel.statusFilter.collectAsStateWithLifecycle()
+    val categoryFilter by viewModel.categoryFilter.collectAsStateWithLifecycle()
+    val isConnectingAccount by viewModel.isConnectingAccount.collectAsStateWithLifecycle()
+    val isScanningFolders by viewModel.isScanningFolders.collectAsStateWithLifecycle()
+    val hasNotificationPermission by viewModel.hasNotificationPermission.collectAsStateWithLifecycle()
+
+    // SAF OpenDocumentTree launcher — Play-Policy compliant internal storage folder picker
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.addStorageFolder(uri, context)
+            currentTab = VaultTab.FOLDERS
+        }
+    }
+
+    // Android 13+ runtime POST_NOTIFICATIONS launcher
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) {
+        viewModel.refreshNotificationPermission()
+    }
+
+    // Google Identity AuthorizationClient resolution launcher
+    val authResolutionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        viewModel.handleAuthActivityResult(result.resultCode, result.data, activity)
+    }
+
+    // Native Google Account Picker launcher — lets user pick ANY Gmail account on the phone
+    val accountPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val selectedEmail = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)
+            if (!selectedEmail.isNullOrBlank()) {
+                viewModel.connectGoogleDrive(activity, selectedEmail)
+            }
+        }
+    }
+
+    val requestNotifications: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            viewModel.refreshNotificationPermission()
+        }
+    }
+
+    // Re-check notification permission when returning from system settings
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            viewModel.refreshNotificationPermission()
+        }
+    }
+
+    // Collect one-shot UI events (snackbars, OAuth resolution dialog, and setup guide)
+    LaunchedEffect(viewModel) {
+        viewModel.events.collect { event ->
+            when (event) {
+                is VaultUiEvent.ShowMessage -> snackbarHostState.showSnackbar(event.message)
+                is VaultUiEvent.LaunchAuthResolution -> {
+                    runCatching {
+                        authResolutionLauncher.launch(
+                            IntentSenderRequest.Builder(event.pendingIntent.intentSender).build(),
+                        )
+                    }.onFailure {
+                        snackbarHostState.showSnackbar("Unable to launch Google Drive authorization.")
+                    }
+                }
+                is VaultUiEvent.LaunchAccountPicker -> {
+                    runCatching {
+                        accountPickerLauncher.launch(event.intent)
+                    }.onFailure {
+                        // Fallback directly to Google Identity AuthorizationClient if picker unavailable
+                        viewModel.connectGoogleDrive(activity)
+                    }
+                }
+                is VaultUiEvent.ShowOAuthSetupHelp -> {
+                    oauthHelpEvent = event
+                }
+            }
+        }
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val useNavigationRail = maxWidth >= 840.dp
+
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            containerColor = MaterialTheme.colorScheme.background,
+            contentWindowInsets = WindowInsets.safeDrawing,
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            bottomBar = {
+                if (!useNavigationRail) {
+                    NavigationBar(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        tonalElevation = 0.dp,
+                    ) {
+                        VaultTab.entries.forEach { tab ->
+                            val selected = currentTab == tab
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = { currentTab = tab },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                        contentDescription = stringResource(tab.labelRes),
+                                    )
+                                },
+                                label = { Text(stringResource(tab.labelRes)) },
+                                modifier = Modifier.testTag(tab.testTag),
+                            )
+                        }
+                    }
+                }
+            },
+            floatingActionButton = {
+                if (currentTab == VaultTab.FOLDERS) {
+                    FloatingActionButton(
+                        onClick = { folderPickerLauncher.launch(null) },
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.testTag("fab_add_folder"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.CreateNewFolder,
+                            contentDescription = stringResource(R.string.cd_add_folder),
+                        )
+                    }
+                }
+            },
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+            ) {
+                if (useNavigationRail) {
+                    NavigationRail(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing),
+                    ) {
+                        VaultTab.entries.forEach { tab ->
+                            val selected = currentTab == tab
+                            NavigationRailItem(
+                                selected = selected,
+                                onClick = { currentTab = tab },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                        contentDescription = stringResource(tab.labelRes),
+                                    )
+                                },
+                                label = { Text(stringResource(tab.labelRes)) },
+                                modifier = Modifier.testTag(tab.testTag),
+                            )
+                        }
+                    }
+                }
+
+                Box(modifier = Modifier.weight(1f)) {
+                    when (currentTab) {
+                        VaultTab.HOME -> HomeScreen(
+                            prefs = prefs,
+                            stats = stats,
+                            activeProgress = activeProgress,
+                            latestSession = sessions.firstOrNull(),
+                            folderCount = folders.size,
+                            hasNotificationPermission = hasNotificationPermission,
+                            isConnectingAccount = isConnectingAccount,
+                            onBackUpNow = { viewModel.startBackupNow() },
+                            onCancelBackup = { viewModel.cancelBackup() },
+                            onConnectDrive = { viewModel.chooseGoogleAccount() },
+                            onAddFolder = { folderPickerLauncher.launch(null) },
+                            onRequestNotifications = requestNotifications,
+                            onOpenFoldersTab = { currentTab = VaultTab.FOLDERS },
+                            onOpenFilesTab = { filter ->
+                                viewModel.setStatusFilter(filter)
+                                currentTab = VaultTab.FILES
+                            },
+                            onOpenSettingsTab = { currentTab = VaultTab.SETTINGS },
+                        )
+
+                        VaultTab.FOLDERS -> FoldersScreen(
+                            folders = folders,
+                            isScanning = isScanningFolders,
+                            onAddFolder = { folderPickerLauncher.launch(null) },
+                            onToggleFolder = { folder, enabled -> viewModel.toggleFolderEnabled(folder, enabled) },
+                            onScanFolder = { folder -> viewModel.scanFolder(folder) },
+                            onBackUpFolderNow = { folder -> viewModel.startBackupNow(folder.treeUri) },
+                            onRemoveFolder = { folder -> viewModel.removeFolder(folder, context) },
+                        )
+
+                        VaultTab.FILES -> FilesScreen(
+                            files = filteredFiles,
+                            sessions = sessions,
+                            searchQuery = searchQuery,
+                            statusFilter = statusFilter,
+                            categoryFilter = categoryFilter,
+                            onSearchChange = viewModel::setSearchQuery,
+                            onStatusFilterChange = viewModel::setStatusFilter,
+                            onCategoryFilterChange = viewModel::setCategoryFilter,
+                            onRetryFile = viewModel::retryFile,
+                        )
+
+                        VaultTab.SETTINGS -> SettingsScreen(
+                            prefs = prefs,
+                            isConnectingAccount = isConnectingAccount,
+                            hasNotificationPermission = hasNotificationPermission,
+                            onConnectDrive = { viewModel.chooseGoogleAccount() },
+                            onDisconnectDrive = { viewModel.disconnectGoogleDrive() },
+                            onAutoBackupToggle = viewModel::updateAutoBackupEnabled,
+                            onIntervalSelect = viewModel::updateIntervalMinutes,
+                            onWifiOnlyToggle = viewModel::updateWifiOnly,
+                            onChargingOnlyToggle = viewModel::updateChargingOnly,
+                            onBatteryNotLowToggle = viewModel::updateBatteryNotLow,
+                            onSkipLargeLimitSelect = viewModel::updateSkipLargeFilesMb,
+                            onDriveFolderNameSave = viewModel::updateDriveRootFolderName,
+                            onRequestNotifications = requestNotifications,
+                            onSendTestNotification = viewModel::sendTestNotification,
+                            onClearLocalIndex = viewModel::clearLocalIndex,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    oauthHelpEvent?.let { help ->
+        AlertDialog(
+            onDismissRequest = { oauthHelpEvent = null },
+            title = {
+                Text(
+                    text = "Google Drive OAuth Setup Needed",
+                    style = MaterialTheme.typography.titleLarge,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = buildString {
+                            append(help.message)
+                            if (help.statusCode != null) append(" (Code ${help.statusCode})")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "Register an Android OAuth 2.0 Client ID in Google Cloud Console using these exact values:",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                    CopyableValueBox(
+                        label = "Package name",
+                        value = help.packageName,
+                        onCopy = {
+                            context.copyToClipboard("DriveVault package name", help.packageName)
+                            scope.launch { snackbarHostState.showSnackbar("Package name copied.") }
+                        },
+                    )
+                    CopyableValueBox(
+                        label = "SHA-1 fingerprint",
+                        value = help.sha1Fingerprint,
+                        onCopy = {
+                            context.copyToClipboard("DriveVault SHA-1", help.sha1Fingerprint)
+                            scope.launch { snackbarHostState.showSnackbar("SHA-1 fingerprint copied.") }
+                        },
+                    )
+                    Text(
+                        text = "To let ALL Gmail accounts sign in without Testing mode, publish your OAuth Consent Screen to 'In production' inside Google Cloud Console (APIs & Services → OAuth consent screen).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    oauthHelpEvent = null
+                    viewModel.connectGoogleDrive(activity)
+                }) {
+                    Text("Retry")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { oauthHelpEvent = null }) {
+                    Text("Close")
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun CopyableValueBox(
+    label: String,
+    value: String,
+    onCopy: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = value,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono),
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+            IconButton(onClick = onCopy) {
+                Icon(
+                    imageVector = Icons.Outlined.ContentCopy,
+                    contentDescription = "Copy $label",
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+private fun Context.copyToClipboard(label: String, text: String) {
+    val manager = getSystemService(ClipboardManager::class.java) ?: return
+    manager.setPrimaryClip(ClipData.newPlainText(label, text))
+}
+

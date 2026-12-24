@@ -7,6 +7,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
@@ -112,6 +114,8 @@ fun DriveVaultRoot(
     val isConnectingAccount by viewModel.isConnectingAccount.collectAsStateWithLifecycle()
     val isScanningFolders by viewModel.isScanningFolders.collectAsStateWithLifecycle()
     val hasNotificationPermission by viewModel.hasNotificationPermission.collectAsStateWithLifecycle()
+    val availableUpdate by viewModel.availableUpdate.collectAsStateWithLifecycle()
+    val isCheckingUpdate by viewModel.isCheckingUpdate.collectAsStateWithLifecycle()
 
     // SAF OpenDocumentTree launcher — Play-Policy compliant internal storage folder picker
     val folderPickerLauncher = rememberLauncherForActivityResult(
@@ -293,6 +297,15 @@ fun DriveVaultRoot(
                             folderCount = folders.size,
                             hasNotificationPermission = hasNotificationPermission,
                             isConnectingAccount = isConnectingAccount,
+                            availableUpdate = availableUpdate,
+                            onDownloadUpdate = { url ->
+                                if (url.startsWith("https://")) {
+                                    runCatching {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                    }
+                                }
+                            },
+                            onDismissUpdate = { viewModel.dismissUpdateBanner() },
                             onBackUpNow = { viewModel.startBackupNow() },
                             onCancelBackup = { viewModel.cancelBackup() },
                             onConnectDrive = { viewModel.chooseGoogleAccount() },
@@ -332,6 +345,8 @@ fun DriveVaultRoot(
                             prefs = prefs,
                             isConnectingAccount = isConnectingAccount,
                             hasNotificationPermission = hasNotificationPermission,
+                            isCheckingUpdate = isCheckingUpdate,
+                            onCheckForUpdates = { viewModel.checkForUpdates(manual = true) },
                             onConnectDrive = { viewModel.chooseGoogleAccount() },
                             onDisconnectDrive = { viewModel.disconnectGoogleDrive() },
                             onAutoBackupToggle = viewModel::updateAutoBackupEnabled,

@@ -9,6 +9,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.AppContainer
+import com.example.BuildConfig
 import com.example.backup.ActiveBackupProgress
 import com.example.backup.BackupProgressHub
 import com.example.data.drive.DriveAuthOutcome
@@ -17,6 +18,8 @@ import com.example.data.local.BackupFileStatus
 import com.example.data.local.BackupPreferences
 import com.example.data.local.BackupSessionLogEntity
 import com.example.data.local.WatchedFolderEntity
+import com.example.update.AppUpdateChecker
+import com.example.update.AppUpdateInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -76,6 +79,7 @@ class VaultViewModel(
     private val driveClient = container.driveClient
     private val notifHelper = container.notificationHelper
     private val scheduler = container.backupScheduler
+    private val updateChecker = AppUpdateChecker()
 
     val preferences: StateFlow<BackupPreferences> = prefsRepo.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), BackupPreferences())
@@ -109,10 +113,22 @@ class VaultViewModel(
     private val _hasNotificationPermission = MutableStateFlow(notifHelper.hasNotificationPermission())
     val hasNotificationPermission: StateFlow<Boolean> = _hasNotificationPermission.asStateFlow()
 
+    private val _availableUpdate = MutableStateFlow<AppUpdateInfo?>(null)
+    val availableUpdate: StateFlow<AppUpdateInfo?> = _availableUpdate.asStateFlow()
+
+    private val _isCheckingUpdate = MutableStateFlow(false)
+    val isCheckingUpdate: StateFlow<Boolean> = _isCheckingUpdate.asStateFlow()
+
     private var pendingAccountEmail: String? = null
 
     private val _events = MutableSharedFlow<VaultUiEvent>()
     val events: SharedFlow<VaultUiEvent> = _events.asSharedFlow()
+
+    init {
+        if (BuildConfig.GITHUB_REPO.isNotBlank()) {
+            checkForUpdates(manual = false)
+        }
+    }
 
     val stats: StateFlow<VaultDashboardStats> = combine(allFiles, watchedFolders) { files, folders ->
         val backed = files.count { it.statusEnum == BackupFileStatus.BACKED_UP }
@@ -499,6 +515,41 @@ class VaultViewModel(
             notifHelper.postTestNotification()
             _events.emit(VaultUiEvent.ShowMessage("Test notification sent."))
         }
+    }
+
+    fun checkForUpdates(manual: Boolean = true) {
+        if (_isCheckingUpdate.value) return
+        val repo = BuildConfig.GITHUB_REPO
+        if (repo.isBlank()) {
+            if (manual) {
+                viewModelScope.launch {
+                    _events.emit(
+                        VaultUiEvent.ShowMessage(
+                            "Updates check works automatically in builds published from GitHub Actions.",
+                        ),
+                    )
+                }
+            }
+            return
+        }
+        viewModelScope.launch {
+            _isCheckingUpdate.value = true
+            val update = updateChecker.checkLatestRelease(repo, BuildConfig.VERSION_NAME)
+            _availableUpdate.value = update
+            _isCheckingUpdate.value = false
+            if (update != null) {
+                notifHelper.postUpdateAvailableNotification(update.versionName, update.downloadUrl)
+                if (manual) {
+                    _events.emit(VaultUiEvent.ShowMessage("New update v${update.versionName} available!"))
+                }
+            } else if (manual) {
+                _events.emit(VaultUiEvent.ShowMessage("You're on the latest version (v${BuildConfig.VERSION_NAME})."))
+            }
+        }
+    }
+
+    fun dismissUpdateBanner() {
+        _availableUpdate.value = null
     }
 
     fun clearLocalIndex() {

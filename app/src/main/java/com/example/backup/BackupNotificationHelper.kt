@@ -28,6 +28,7 @@ class BackupNotificationHelper(private val context: Context) {
         const val NOTIFICATION_ID_STATUS = 1002
         const val NOTIFICATION_ID_AUTH = 1003
         const val NOTIFICATION_ID_TEST = 1004
+        const val NOTIFICATION_ID_UPDATE = 1005
     }
 
     fun createChannels() {
@@ -173,6 +174,34 @@ class BackupNotificationHelper(private val context: Context) {
 
         runCatching {
             NotificationManagerCompat.from(context).notify(NOTIFICATION_ID_TEST, notification)
+        }
+    }
+
+    fun postUpdateAvailableNotification(versionName: String, downloadUrl: String) {
+        if (!hasNotificationPermission()) return
+        if (!downloadUrl.startsWith("https://")) return
+
+        val viewIntent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(downloadUrl)).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            context,
+            NOTIFICATION_ID_UPDATE,
+            viewIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val notification = NotificationCompat.Builder(context, CHANNEL_STATUS_ID)
+            .setSmallIcon(R.drawable.ic_stat_backup)
+            .setContentTitle("DriveVault v$versionName available")
+            .setContentText("Tap to download the latest APK update from GitHub Releases.")
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setContentIntent(pendingIntent)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify(NOTIFICATION_ID_UPDATE, notification)
         }
     }
 

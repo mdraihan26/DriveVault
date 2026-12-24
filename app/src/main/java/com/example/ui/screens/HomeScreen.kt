@@ -82,6 +82,8 @@ import com.example.ui.components.SectionHeader
 import com.example.ui.theme.CobaltDark
 import com.example.ui.theme.GlacierTealBright
 import com.example.ui.theme.JetBrainsMono
+import com.example.update.AppUpdateInfo
+import androidx.compose.material.icons.rounded.SystemUpdate
 
 @Composable
 fun HomeScreen(
@@ -92,6 +94,9 @@ fun HomeScreen(
     folderCount: Int,
     hasNotificationPermission: Boolean,
     isConnectingAccount: Boolean,
+    availableUpdate: AppUpdateInfo?,
+    onDownloadUpdate: (String) -> Unit,
+    onDismissUpdate: () -> Unit,
     onBackUpNow: () -> Unit,
     onCancelBackup: () -> Unit,
     onConnectDrive: () -> Unit,
@@ -301,6 +306,63 @@ fun HomeScreen(
             if (!hasNotificationPermission) {
                 item {
                     NotificationPermissionBanner(onEnableClick = onRequestNotifications)
+                }
+            }
+
+            // GitHub Releases Update Available Banner
+            if (availableUpdate != null) {
+                item {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.secondary.copy(alpha = 0.2f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.SystemUpdate,
+                                    contentDescription = "App update available",
+                                    tint = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Update available • v${availableUpdate.versionName}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                                Text(
+                                    text = "Tap Update to download the latest APK.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                                )
+                            }
+                            Button(
+                                onClick = { onDownloadUpdate(availableUpdate.downloadUrl) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.secondary,
+                                    contentColor = Color.White,
+                                ),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.testTag("download_update_button"),
+                            ) {
+                                Text("Update", maxLines = 1)
+                            }
+                        }
+                    }
                 }
             }
 

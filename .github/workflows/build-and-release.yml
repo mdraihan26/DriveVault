@@ -32,10 +32,15 @@ jobs:
         run: chmod +x gradlew
 
       - name: Prepare debug keystore
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          if [ -f debug.keystore.base64 ]; then
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            echo "$DEBUG_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > debug.keystore
+          elif [ -f debug.keystore.base64 ]; then
             tr -d '\r\n ' < debug.keystore.base64 | base64 --decode > debug.keystore
           elif [ ! -f debug.keystore ]; then
+            echo "::warning::No persistent keystore found. Add DEBUG_KEYSTORE_BASE64 or KEYSTORE_BASE64 secret so future APK updates keep the same SHA-1 and update cleanly."
             keytool -genkeypair -v \
               -keystore debug.keystore \
               -storepass android \
@@ -44,16 +49,22 @@ jobs:
               -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
           fi
+          keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA1:" || true
 
-      - name: Determine release tag
+      - name: Determine release version
         id: meta
         run: |
+          RUN_NUM="${GITHUB_RUN_NUMBER}"
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF_NAME}"
+            VER_NAME="${TAG#v}"
           else
-            TAG="v1.0.${GITHUB_RUN_NUMBER}"
+            VER_NAME="1.0.${RUN_NUM}"
+            TAG="v${VER_NAME}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VER_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${RUN_NUM}" >> "$GITHUB_OUTPUT"
 
       - name: Check release signing secrets
         id: signing
@@ -81,11 +92,19 @@ jobs:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease --no-daemon
+        run: |
+          ./gradlew :app:assembleRelease --no-daemon \
+            -PappVersionCode=${{ steps.meta.outputs.version_code }} \
+            -PappVersionName="${{ steps.meta.outputs.version_name }}" \
+            -PgithubRepo="${{ github.repository }}"
 
       - name: Build Installable Debug APK
         if: steps.signing.outputs.use_release != 'true'
-        run: ./gradlew :app:assembleDebug --no-daemon
+        run: |
+          ./gradlew :app:assembleDebug --no-daemon \
+            -PappVersionCode=${{ steps.meta.outputs.version_code }} \
+            -PappVersionName="${{ steps.meta.outputs.version_name }}" \
+            -PgithubRepo="${{ github.repository }}"
 
       - name: Package APK asset
         env:

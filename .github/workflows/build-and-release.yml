@@ -7,12 +7,26 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+  schedule:
+    # Runs every 5 days to keep the cached debug keystore alive (GitHub evicts unused caches after 7 days)
+    - cron: '0 0 */5 * *'
 
 permissions:
   contents: write
 
 jobs:
+  keep-keystore-alive:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Touch cached debug keystore to reset expiry timer
+        uses: actions/cache/restore@v4
+        with:
+          path: debug.keystore
+          key: drivevault-debug-keystore-v1
+
   build-apk:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
 
     steps:

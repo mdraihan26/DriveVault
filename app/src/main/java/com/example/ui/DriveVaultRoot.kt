@@ -14,8 +14,10 @@ import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -44,16 +46,21 @@ import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
@@ -65,6 +72,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -91,6 +99,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.example.BuildConfig
 import com.example.R
 import com.example.data.storage.StorageScanner
+import com.example.ui.components.StorageBrowserDialog
 import com.example.ui.screens.FilesScreen
 import com.example.ui.screens.FoldersScreen
 import com.example.ui.screens.HomeScreen
@@ -111,6 +120,7 @@ private enum class VaultTab(
     SETTINGS(R.string.nav_settings, Icons.Rounded.Settings, Icons.Outlined.Settings, "nav_settings"),
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DriveVaultRoot(
     viewModel: VaultViewModel,
@@ -122,6 +132,7 @@ fun DriveVaultRoot(
     val scope = rememberCoroutineScope()
     var currentTab by rememberSaveable { mutableStateOf(VaultTab.HOME) }
     var oauthHelpEvent by remember { mutableStateOf<VaultUiEvent.ShowOAuthSetupHelp?>(null) }
+    var showAddPickerSheet by remember { mutableStateOf(false) }
 
     val prefs by viewModel.preferences.collectAsStateWithLifecycle()
     val folders by viewModel.watchedFolders.collectAsStateWithLifecycle()
@@ -136,10 +147,31 @@ fun DriveVaultRoot(
     val isScanningFolders by viewModel.isScanningFolders.collectAsStateWithLifecycle()
     val hasNotificationPermission by viewModel.hasNotificationPermission.collectAsStateWithLifecycle()
     val hasAllFilesAccess by viewModel.hasAllFilesAccess.collectAsStateWithLifecycle()
+    val showStorageBrowser by viewModel.showStorageBrowser.collectAsStateWithLifecycle()
     val availableUpdate by viewModel.availableUpdate.collectAsStateWithLifecycle()
     val isCheckingUpdate by viewModel.isCheckingUpdate.collectAsStateWithLifecycle()
 
-    // SAF OpenDocumentTree launcher — Play-Policy compliant internal storage folder picker
+    // SAF single/multi file picker — works immediately without All Files Access
+    val pickFilesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.addSelectedContentUris(uris, context)
+            currentTab = VaultTab.FOLDERS
+        }
+    }
+
+    // Zero-permission Android Photo Picker for individual or multiple photos/videos
+    val pickPhotosLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.addSelectedContentUris(uris, context)
+            currentTab = VaultTab.FOLDERS
+        }
+    }
+
+    // SAF OpenDocumentTree launcher (kept as optional fallback inside the sheet)
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
     ) { uri ->
@@ -288,7 +320,7 @@ fun DriveVaultRoot(
             floatingActionButton = {
                 if (currentTab == VaultTab.FOLDERS) {
                     FloatingActionButton(
-                        onClick = { folderPickerLauncher.launch(null) },
+                        onClick = { showAddPickerSheet = true },
                         containerColor = MaterialTheme.colorScheme.primary,
                         contentColor = MaterialTheme.colorScheme.onPrimary,
                         modifier = Modifier.testTag("fab_add_folder"),
@@ -351,7 +383,7 @@ fun DriveVaultRoot(
                             onBackUpNow = { viewModel.startBackupNow() },
                             onCancelBackup = { viewModel.cancelBackup() },
                             onConnectDrive = { viewModel.chooseGoogleAccount() },
-                            onAddFolder = { folderPickerLauncher.launch(null) },
+                            onAddFolder = { showAddPickerSheet = true },
                             onRequestNotifications = requestNotifications,
                             onOpenFoldersTab = { currentTab = VaultTab.FOLDERS },
                             onOpenFilesTab = { filter ->
@@ -366,10 +398,10 @@ fun DriveVaultRoot(
                             isScanning = isScanningFolders,
                             hasAllFilesAccess = hasAllFilesAccess,
                             hasEntireStorageSelected = folders.any {
-                                StorageScanner.extractLocalDirPath(it.treeUri) != null
+                                StorageScanner.isEntireStorageUri(it.treeUri)
                             },
                             onSelectEntireStorage = { viewModel.selectEntireInternalStorage() },
-                            onAddFolder = { folderPickerLauncher.launch(null) },
+                            onAddFolder = { showAddPickerSheet = true },
                             onToggleFolder = { folder, enabled -> viewModel.toggleFolderEnabled(folder, enabled) },
                             onScanFolder = { folder -> viewModel.scanFolder(folder) },
                             onBackUpFolderNow = { folder -> viewModel.startBackupNow(folder.treeUri) },
@@ -475,6 +507,88 @@ fun DriveVaultRoot(
         )
     }
 
+    // Add-to-backup chooser sheet: Unrestricted In-App Browser, Photo Picker, File Picker, or System Picker
+    if (showAddPickerSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showAddPickerSheet = false },
+            sheetState = sheetState,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "Add to Google Drive Backup",
+                    style = MaterialTheme.typography.titleLarge,
+                )
+                Text(
+                    text = "Select any folder (including Download & root), or pick specific photos and files by name.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                AddPickerOptionRow(
+                    icon = Icons.Rounded.FolderOpen,
+                    title = "Browse Folders, Photos & Files",
+                    subtitle = if (hasAllFilesAccess) {
+                        "Pick Download, Internal Storage, subfolders, or any file/photo"
+                    } else {
+                        "Grant All Files Access once • No \"Can't use this folder\" block"
+                    },
+                    highlighted = true,
+                    onClick = {
+                        showAddPickerSheet = false
+                        currentTab = VaultTab.FOLDERS
+                        viewModel.openStorageBrowser()
+                    },
+                )
+                AddPickerOptionRow(
+                    icon = Icons.Rounded.Image,
+                    title = "Pick Photos & Videos",
+                    subtitle = "Choose specific photos or videos from your gallery",
+                    onClick = {
+                        showAddPickerSheet = false
+                        pickPhotosLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+                        )
+                    },
+                )
+                AddPickerOptionRow(
+                    icon = Icons.Rounded.Description,
+                    title = "Pick Files (PDF, Docs, ZIP…)",
+                    subtitle = "Choose one or more individual files with exact names",
+                    onClick = {
+                        showAddPickerSheet = false
+                        pickFilesLauncher.launch(arrayOf("*/*"))
+                    },
+                )
+                AddPickerOptionRow(
+                    icon = Icons.Rounded.Folder,
+                    title = "System Folder Picker",
+                    subtitle = "Standard Android picker (may block root & Download)",
+                    onClick = {
+                        showAddPickerSheet = false
+                        folderPickerLauncher.launch(null)
+                    },
+                )
+                Spacer(modifier = Modifier.padding(bottom = 12.dp))
+            }
+        }
+    }
+
+    // Unrestricted in-app storage browser (select ANY folder, subfolder, photo, or file)
+    if (showStorageBrowser) {
+        StorageBrowserDialog(
+            onDismiss = { viewModel.dismissStorageBrowser() },
+            onConfirmSelection = { selectedItems ->
+                viewModel.addBrowserSelections(selectedItems)
+                currentTab = VaultTab.FOLDERS
+            },
+        )
+    }
+
     // Mandatory Force Update gate — user must either update or quit the app
     availableUpdate?.let { update ->
         BackHandler(enabled = true) {
@@ -494,6 +608,81 @@ fun DriveVaultRoot(
                 activity?.finishAndRemoveTask() ?: activity?.finishAffinity()
             },
         )
+    }
+}
+
+@Composable
+private fun AddPickerOptionRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    highlighted: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (highlighted) {
+            MaterialTheme.colorScheme.primaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(
+                        if (highlighted) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = title,
+                    tint = if (highlighted) {
+                        MaterialTheme.colorScheme.onPrimary
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = if (highlighted) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (highlighted) {
+                        MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+            }
+        }
     }
 }
 

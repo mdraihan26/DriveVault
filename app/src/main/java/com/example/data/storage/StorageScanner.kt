@@ -24,12 +24,28 @@ data class ScannedStorageFile(
     val lastModified: Long,
 )
 
+data class StorageBrowserItem(
+    val absolutePath: String,
+    val name: String,
+    val isDirectory: Boolean,
+    val sizeBytes: Long,
+    val lastModified: Long,
+    val mimeType: String,
+    val childCount: Int = 0,
+) {
+    val isImage: Boolean get() = !isDirectory && mimeType.startsWith("image/")
+    val isVideo: Boolean get() = !isDirectory && mimeType.startsWith("video/")
+    val isAudio: Boolean get() = !isDirectory && mimeType.startsWith("audio/")
+    val isPdf: Boolean get() = !isDirectory && (mimeType == "application/pdf" || name.endsWith(".pdf", ignoreCase = true))
+}
+
 class StorageScanner(private val context: Context) {
 
     private val resolver: ContentResolver get() = context.contentResolver
 
     companion object {
         const val LOCAL_DIR_SCHEME = "localdir"
+        const val LOCAL_FILE_SCHEME = "localfile"
 
         fun hasAllFilesAccess(): Boolean {
             return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
@@ -43,64 +59,241 @@ class StorageScanner(private val context: Context) {
             return "$LOCAL_DIR_SCHEME://$absolutePath"
         }
 
+        fun buildLocalFileUri(absolutePath: String): String {
+            return "$LOCAL_FILE_SCHEME://$absolutePath"
+        }
+
         fun extractLocalDirPath(treeUriString: String): String? {
             if (!treeUriString.startsWith("$LOCAL_DIR_SCHEME://")) return null
             return treeUriString.removePrefix("$LOCAL_DIR_SCHEME://").takeIf { it.isNotBlank() }
+        }
+
+        fun extractLocalFilePath(uriString: String): String? {
+            if (!uriString.startsWith("$LOCAL_FILE_SCHEME://")) return null
+            return uriString.removePrefix("$LOCAL_FILE_SCHEME://").takeIf { it.isNotBlank() }
+        }
+
+        fun isEntireStorageUri(uriString: String): Boolean {
+            val path = extractLocalDirPath(uriString) ?: return false
+            return File(path).absolutePath == File(getInternalStorageRootPath()).absolutePath
+        }
+
+        fun listDirectoryChildren(directoryPath: String): List<StorageBrowserItem> {
+            val dir = File(directoryPath)
+            if (!dir.exists() || !dir.isDirectory) return emptyList()
+            val rootPath = runCatching { File(getInternalStorageRootPath()).canonicalPath }
+                .getOrDefault(getInternalStorageRootPath())
+            val dirCanonical = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
+            if (dirCanonical != rootPath && !dirCanonical.startsWith(rootPath + File.separator)) {
+                return emptyList()
+            }
+
+            val children = runCatching { dir.listFiles() }.getOrNull() ?: return emptyList()
+            val items = ArrayList<StorageBrowserItem>(children.size)
+            for (child in children) {
+                val name = child.name
+                if (name.isBlank()) continue
+                val relToRoot = child.absolutePath.removePrefix(rootPath).trimStart(File.separatorChar)
+                val lowerRel = relToRoot.lowercase()
+                val lowerName = name.lowercase()
+                // Hide restricted OS cache folders that Android 11+ blocks anyway
+                if (child.isDirectory && (lowerRel == "android/data" || lowerRel == "android/obb" ||
+                        lowerName == ".thumbnails" || lowerName == ".trashed")
+                ) {
+                    continue
+                }
+                if (child.isDirectory) {
+                    val count = runCatching { child.list()?.size ?: 0 }.getOrDefault(0)
+                    items.add(
+                        StorageBrowserItem(
+                            absolutePath = child.absolutePath,
+                            name = name,
+                            isDirectory = true,
+                            sizeBytes = 0L,
+                            lastModified = child.lastModified().coerceAtLeast(0L),
+                            mimeType = DocumentsContract.Document.MIME_TYPE_DIR,
+                            childCount = count,
+                        ),
+                    )
+                } else if (child.isFile && child.canRead()) {
+                    items.add(
+                        StorageBrowserItem(
+                            absolutePath = child.absolutePath,
+                            name = name,
+                            isDirectory = false,
+                            sizeBytes = child.length().coerceAtLeast(0L),
+                            lastModified = child.lastModified().coerceAtLeast(0L),
+                            mimeType = staticInferMimeType(name),
+                        ),
+                    )
+                }
+            }
+            return items.sortedWith(
+                compareByDescending<StorageBrowserItem> { it.isDirectory }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name },
+            )
+        }
+
+        fun staticInferMimeType(fileName: String): String {
+            val ext = fileName.substringAfterLast('.', missingDelimiterValue = "").lowercase()
+            if (ext.isBlank()) return "application/octet-stream"
+            return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                ?: "application/octet-stream"
+        }
+
+        fun describeKindLabel(mimeType: String, fileName: String): String {
+            return when {
+                mimeType.startsWith("image/") -> "Selected photo"
+                mimeType.startsWith("video/") -> "Selected video"
+                mimeType.startsWith("audio/") -> "Selected audio"
+                mimeType == "application/pdf" || fileName.endsWith(".pdf", ignoreCase = true) -> "Selected PDF"
+                else -> "Selected file"
+            }
         }
     }
 
     fun resolveFolderDisplayName(treeUri: Uri): String {
         val raw = treeUri.toString()
-        if (raw.startsWith("$LOCAL_DIR_SCHEME://")) {
-            val path = extractLocalDirPath(raw).orEmpty()
-            return if (path == getInternalStorageRootPath()) {
+        extractLocalFilePath(raw)?.let { path ->
+            return File(path).name.ifBlank { "Selected file" }
+        }
+        extractLocalDirPath(raw)?.let { path ->
+            return if (File(path).absolutePath == File(getInternalStorageRootPath()).absolutePath) {
                 "Internal Storage"
             } else {
                 File(path).name.ifBlank { "Internal Storage" }
             }
         }
 
-        val docFile = runCatching { DocumentFile.fromTreeUri(context, treeUri) }.getOrNull()
-        val rawName = docFile?.name
-        if (!rawName.isNullOrBlank()) return rawName
+        if (DocumentsContract.isTreeUri(treeUri)) {
+            val docFile = runCatching { DocumentFile.fromTreeUri(context, treeUri) }.getOrNull()
+            val rawName = docFile?.name
+            if (!rawName.isNullOrBlank()) return rawName
 
-        val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
-        if (!docId.isNullOrBlank()) {
-            val cleaned = docId.substringAfter(':').trim('/')
-            if (cleaned.isNotBlank()) return cleaned.substringAfterLast('/')
+            val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+            if (!docId.isNullOrBlank()) {
+                val cleaned = docId.substringAfter(':').trim('/')
+                if (cleaned.isNotBlank()) return cleaned.substringAfterLast('/')
+            }
+            return "Internal Storage"
         }
-        return "Internal Storage"
+
+        val singleDoc = runCatching { DocumentFile.fromSingleUri(context, treeUri) }.getOrNull()
+        val singleName = singleDoc?.name
+        if (!singleName.isNullOrBlank()) return singleName
+
+        return treeUri.lastPathSegment?.substringAfterLast('/')?.ifBlank { "Selected file" } ?: "Selected file"
     }
 
     fun resolveFolderHint(treeUri: Uri): String {
         val raw = treeUri.toString()
-        if (raw.startsWith("$LOCAL_DIR_SCHEME://")) {
-            return "Entire phone storage • All folders & files"
+        val rootPath = getInternalStorageRootPath()
+        extractLocalFilePath(raw)?.let { path ->
+            val file = File(path)
+            val parentRel = file.parentFile?.absolutePath
+                ?.removePrefix(rootPath)
+                ?.trim('/')
+                .orEmpty()
+            val kind = describeKindLabel(inferMimeType(file.name), file.name)
+            return if (parentRel.isBlank()) {
+                "$kind • Internal storage"
+            } else {
+                "$kind • Internal storage / $parentRel"
+            }
         }
-        val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull().orEmpty()
-        val path = docId.substringAfter(':', missingDelimiterValue = "").trim('/')
-        return if (path.isBlank()) "Internal storage" else "Internal storage / $path"
+        extractLocalDirPath(raw)?.let { path ->
+            val rel = File(path).absolutePath.removePrefix(rootPath).trim('/')
+            return if (rel.isBlank()) {
+                "Entire phone storage • All folders & files"
+            } else {
+                "Internal storage / $rel"
+            }
+        }
+        if (DocumentsContract.isTreeUri(treeUri)) {
+            val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull().orEmpty()
+            val path = docId.substringAfter(':', missingDelimiterValue = "").trim('/')
+            return if (path.isBlank()) "Internal storage" else "Internal storage / $path"
+        }
+        val doc = runCatching { DocumentFile.fromSingleUri(context, treeUri) }.getOrNull()
+        val mime = doc?.type ?: inferMimeType(doc?.name.orEmpty())
+        return describeKindLabel(mime, doc?.name.orEmpty())
     }
 
     /**
-     * Automatically routes full internal storage URIs (localdir://) to direct recursive
-     * File traversal and SAF folder URIs (content://) to DocumentsContract cursor traversal.
+     * Automatically routes:
+     * - localdir:// URIs -> direct recursive File traversal
+     * - localfile:// URIs -> single local file/photo
+     * - content:// tree URIs -> SAF DocumentsContract cursor traversal
+     * - content:// single document URIs -> single selected photo/file
      */
     suspend fun scanFolder(
         treeUri: Uri,
         folderDisplayName: String,
         maxFilesLimit: Int = 25_000,
     ): List<ScannedStorageFile> {
-        val localPath = extractLocalDirPath(treeUri.toString())
-        if (localPath != null) {
+        val raw = treeUri.toString()
+        extractLocalFilePath(raw)?.let { filePath ->
+            return scanSingleLocalFile(File(filePath), raw, folderDisplayName)
+        }
+        extractLocalDirPath(raw)?.let { localPath ->
             return scanDirectDirectory(
                 rootDir = File(localPath),
-                folderUriString = treeUri.toString(),
+                folderUriString = raw,
                 folderDisplayName = folderDisplayName,
                 maxFilesLimit = maxFilesLimit,
             )
         }
-        return scanSafTree(treeUri, folderDisplayName, maxFilesLimit)
+        if (DocumentsContract.isTreeUri(treeUri)) {
+            return scanSafTree(treeUri, folderDisplayName, maxFilesLimit)
+        }
+        return scanSingleContentUri(treeUri, folderDisplayName)
+    }
+
+    private fun scanSingleLocalFile(
+        file: File,
+        folderUriString: String,
+        displayName: String,
+    ): List<ScannedStorageFile> {
+        if (!file.exists() || !file.isFile || !file.canRead()) return emptyList()
+        val name = file.name.ifBlank { displayName }
+        return listOf(
+            ScannedStorageFile(
+                localKey = "$folderUriString|$name",
+                folderUri = folderUriString,
+                documentUri = Uri.fromFile(file).toString(),
+                fileName = name,
+                relativePath = name,
+                folderDisplayName = displayName,
+                mimeType = inferMimeType(name),
+                sizeBytes = file.length().coerceAtLeast(0L),
+                lastModified = file.lastModified().coerceAtLeast(0L),
+            ),
+        )
+    }
+
+    private fun scanSingleContentUri(
+        uri: Uri,
+        displayName: String,
+    ): List<ScannedStorageFile> {
+        val doc = runCatching { DocumentFile.fromSingleUri(context, uri) }.getOrNull()
+        val name = doc?.name?.takeIf { it.isNotBlank() } ?: displayName
+        val mime = doc?.type?.takeIf { it.isNotBlank() } ?: inferMimeType(name)
+        val size = doc?.length()?.coerceAtLeast(0L) ?: 0L
+        val modified = doc?.lastModified()?.coerceAtLeast(0L) ?: 0L
+        val uriString = uri.toString()
+        return listOf(
+            ScannedStorageFile(
+                localKey = "$uriString|$name",
+                folderUri = uriString,
+                documentUri = uriString,
+                fileName = name,
+                relativePath = name,
+                folderDisplayName = name,
+                mimeType = if (mime == "application/octet-stream") inferMimeType(name) else mime,
+                sizeBytes = size,
+                lastModified = modified,
+            ),
+        )
     }
 
     private suspend fun scanDirectDirectory(

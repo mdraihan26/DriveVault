@@ -55,8 +55,13 @@ import com.example.R
 import com.example.data.local.WatchedFolderEntity
 import com.example.ui.FormatUtils
 import com.example.ui.theme.JetBrainsMono
+import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.Videocam
+import com.example.data.storage.StorageScanner
 
 @Composable
 fun FoldersScreen(
@@ -237,7 +242,7 @@ fun FoldersScreen(
                             )
                         }
                         Text(
-                            text = "Select folders like DCIM, Documents, or Download once. DriveVault keeps access securely and backs up photos, videos, PDFs, ZIPs, APKs, audio, and all other files.",
+                            text = "Tap Add to browse Internal Storage, Download, any subfolder, or individual photos, PDFs, and files — with zero \"Can't use this folder\" restrictions.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
                         )
@@ -387,16 +392,26 @@ private fun WatchedFolderCard(
                         ),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Folder,
-                        contentDescription = folder.displayName,
-                        tint = if (folder.isEnabled) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        modifier = Modifier.size(24.dp),
-                    )
+                val itemIcon = when {
+                    StorageScanner.isEntireStorageUri(folder.treeUri) -> Icons.Rounded.PhoneAndroid
+                    folder.relativeHint.startsWith("Selected photo", ignoreCase = true) -> Icons.Rounded.Image
+                    folder.relativeHint.startsWith("Selected video", ignoreCase = true) -> Icons.Rounded.Videocam
+                    folder.relativeHint.startsWith("Selected audio", ignoreCase = true) -> Icons.Rounded.AudioFile
+                    StorageScanner.extractLocalFilePath(folder.treeUri) != null ||
+                        folder.relativeHint.startsWith("Selected PDF", ignoreCase = true) ||
+                        folder.relativeHint.startsWith("Selected file", ignoreCase = true) -> Icons.Rounded.Description
+                    else -> Icons.Outlined.Folder
+                }
+                Icon(
+                    imageVector = itemIcon,
+                    contentDescription = folder.displayName,
+                    tint = if (folder.isEnabled) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    modifier = Modifier.size(24.dp),
+                )
                 }
 
                 Column(modifier = Modifier.weight(1f)) {

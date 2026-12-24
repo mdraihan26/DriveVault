@@ -18,6 +18,7 @@ import com.example.data.local.BackupFileStatus
 import com.example.data.local.BackupPreferences
 import com.example.data.local.BackupSessionLogEntity
 import com.example.data.local.WatchedFolderEntity
+import com.example.data.storage.StorageBrowserItem
 import com.example.data.storage.StorageScanner
 import com.example.update.AppUpdateChecker
 import com.example.update.AppUpdateInfo
@@ -119,6 +120,10 @@ class VaultViewModel(
     val hasAllFilesAccess: StateFlow<Boolean> = _hasAllFilesAccess.asStateFlow()
 
     private var pendingEntireStorageAdd = false
+    private var pendingOpenBrowserAfterPermission = false
+
+    private val _showStorageBrowser = MutableStateFlow(false)
+    val showStorageBrowser: StateFlow<Boolean> = _showStorageBrowser.asStateFlow()
 
     private val _availableUpdate = MutableStateFlow<AppUpdateInfo?>(null)
     val availableUpdate: StateFlow<AppUpdateInfo?> = _availableUpdate.asStateFlow()
@@ -190,9 +195,97 @@ class VaultViewModel(
     fun refreshAllFilesAccess() {
         val granted = StorageScanner.hasAllFilesAccess()
         _hasAllFilesAccess.value = granted
-        if (granted && pendingEntireStorageAdd) {
-            pendingEntireStorageAdd = false
-            addEntireInternalStorageFolder()
+        if (granted) {
+            if (pendingEntireStorageAdd) {
+                pendingEntireStorageAdd = false
+                addEntireInternalStorageFolder()
+            }
+            if (pendingOpenBrowserAfterPermission) {
+                pendingOpenBrowserAfterPermission = false
+                _showStorageBrowser.value = true
+            }
+        }
+    }
+
+    fun openStorageBrowser() {
+        if (StorageScanner.hasAllFilesAccess()) {
+            _showStorageBrowser.value = true
+        } else {
+            pendingOpenBrowserAfterPermission = true
+            viewModelScope.launch {
+                _events.emit(VaultUiEvent.RequestAllFilesAccess)
+            }
+        }
+    }
+
+    fun dismissStorageBrowser() {
+        _showStorageBrowser.value = false
+    }
+
+    fun addBrowserSelections(items: List<StorageBrowserItem>) {
+        _showStorageBrowser.value = false
+        if (items.isEmpty()) return
+        viewModelScope.launch {
+            val addedFolders = mutableListOf<WatchedFolderEntity>()
+            for (item in items) {
+                val uriString = if (item.isDirectory) {
+                    StorageScanner.buildLocalDirUri(item.absolutePath)
+                } else {
+                    StorageScanner.buildLocalFileUri(item.absolutePath)
+                }
+                val parsedUri = Uri.parse(uriString)
+                val folder = WatchedFolderEntity(
+                    treeUri = uriString,
+                    displayName = scanner.resolveFolderDisplayName(parsedUri),
+                    relativeHint = scanner.resolveFolderHint(parsedUri),
+                    isEnabled = true,
+                    addedAt = System.currentTimeMillis(),
+                )
+                folderDao.upsertFolder(folder)
+                addedFolders.add(folder)
+            }
+
+            if (addedFolders.size == 1) {
+                val first = addedFolders.first()
+                _events.emit(VaultUiEvent.ShowMessage("Added \"${first.displayName}\". Scanning…"))
+                scanSingleFolder(first)
+            } else {
+                _events.emit(VaultUiEvent.ShowMessage("Added ${addedFolders.size} items. Scanning…"))
+                addedFolders.forEach { scanSingleFolder(it) }
+            }
+        }
+    }
+
+    fun addSelectedContentUris(uris: List<Uri>, context: Context) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val added = mutableListOf<WatchedFolderEntity>()
+            for (uri in uris) {
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                }
+                val displayName = scanner.resolveFolderDisplayName(uri)
+                val hint = scanner.resolveFolderHint(uri)
+                val entry = WatchedFolderEntity(
+                    treeUri = uri.toString(),
+                    displayName = displayName,
+                    relativeHint = hint,
+                    isEnabled = true,
+                    addedAt = System.currentTimeMillis(),
+                )
+                folderDao.upsertFolder(entry)
+                added.add(entry)
+            }
+            if (added.size == 1) {
+                _events.emit(VaultUiEvent.ShowMessage("Added \"${added.first().displayName}\"."))
+                scanSingleFolder(added.first())
+            } else {
+                _events.emit(VaultUiEvent.ShowMessage("Added ${added.size} selected items."))
+                added.forEach { scanSingleFolder(it) }
+            }
         }
     }
 

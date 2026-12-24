@@ -16,7 +16,18 @@ import com.example.data.local.BackupSessionStatus
 import com.example.data.local.BackupTrigger
 import com.example.ui.FormatUtils
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
 class BackupWorker(
@@ -28,7 +39,8 @@ class BackupWorker(
         const val KEY_TRIGGER = "backup_trigger"
         const val KEY_ONLY_FOLDER_URI = "only_folder_uri"
         private const val TAG = "BackupWorker"
-        private const val NOTIFICATION_THROTTLE_MS = 350L
+        private const val NOTIFICATION_THROTTLE_MS = 300L
+        private const val MAX_PARALLEL_UPLOADS = 4
     }
 
     override suspend fun doWork(): Result {
@@ -316,146 +328,224 @@ class BackupWorker(
                 return Result.failure()
             }
 
-            val totalPlannedBytes = uploadQueue.sumOf { it.sizeBytes.coerceAtLeast(1L) }
-            val totalToUpload = uploadQueue.size
-            var lastNotifTime = 0L
+            // Clear stale remote listing cache so duplicate checks are fresh for this run
+            driveClient.clearRemoteFilesCache()
 
-            // 4. Upload every queued file to Google Drive with live progress notification
-            for ((index, record) in uploadQueue.withIndex()) {
-                coroutineContext.ensureActive()
+            // Sort smallest-first so screenshots, docs & PDFs fly to Drive immediately
+            val sortedQueue = uploadQueue.sortedBy { it.sizeBytes.coerceAtLeast(0L) }
+            val totalPlannedBytes = sortedQueue.sumOf { it.sizeBytes.coerceAtLeast(1L) }
+            val totalToUpload = sortedQueue.size
 
-                val fileIndex = index + 1
-                fileDao.updateStatus(record.localKey, BackupFileStatus.UPLOADING.name, null)
+            val uploadedCount = AtomicInteger(0)
+            val failedCount = AtomicInteger(0)
+            val startedCount = AtomicInteger(0)
+            val uploadedBytesTotal = AtomicLong(0L)
+            val inFlightBytesTotal = AtomicLong(0L)
+            val lastNotifTime = AtomicLong(0L)
+            val tokenMutex = Mutex()
+            val folderStatCounters = ConcurrentHashMap<String, AtomicInteger>()
+            val semaphore = Semaphore(MAX_PARALLEL_UPLOADS)
 
-                val percentStart = if (totalPlannedBytes > 0L) {
-                    ((bytesUploaded.toFloat() / totalPlannedBytes.toFloat()) * 100f).toInt().coerceIn(0, 99)
-                } else {
-                    ((index.toFloat() / totalToUpload.toFloat()) * 100f).toInt().coerceIn(0, 99)
-                }
+            // 4. Upload up to 4 files concurrently with live speed & progress notifications
+            coroutineScope {
+                sortedQueue.map { record ->
+                    async(Dispatchers.IO) {
+                        semaphore.withPermit {
+                            coroutineContext.ensureActive()
+                            val fileIndex = startedCount.incrementAndGet()
+                            fileDao.updateStatus(record.localKey, BackupFileStatus.UPLOADING.name, null)
 
-                notifHelper.updateProgressNotification(
-                    workId = id,
-                    title = applicationContext.getString(R.string.notif_title_backing_up, fileIndex, totalToUpload),
-                    contentText = "${record.fileName} • ${FormatUtils.formatBytes(record.sizeBytes)}",
-                    progressPercent = percentStart,
-                    indeterminate = false,
-                )
+                            val lastSentForFile = AtomicLong(0L)
+                            val tokenSnapshot = tokenMutex.withLock { accessToken }
 
-                try {
-                    val parentDriveId = driveClient.ensureFolderHierarchy(
-                        accessToken = accessToken,
-                        rootFolderId = rootFolderId,
-                        folderDisplayName = record.folderDisplayName,
-                        relativePath = record.relativePath,
-                    )
+                            try {
+                                val parentDriveId = driveClient.ensureFolderHierarchy(
+                                    accessToken = tokenSnapshot,
+                                    rootFolderId = rootFolderId,
+                                    folderDisplayName = record.folderDisplayName,
+                                    relativePath = record.relativePath,
+                                )
 
-                    // Check if same-name same-size file already exists in Drive folder to avoid duplicates
-                    val existingRemote = driveClient.findExistingFile(
-                        accessToken = accessToken,
-                        fileName = record.fileName,
-                        parentFolderId = parentDriveId,
-                    )
+                                // Single batched lookup per Drive folder (avoids hundreds of serial search requests)
+                                val existingRemote = driveClient.findExistingFile(
+                                    accessToken = tokenSnapshot,
+                                    fileName = record.fileName,
+                                    parentFolderId = parentDriveId,
+                                )
 
-                    val uploadedInfo = if (existingRemote != null && existingRemote.sizeBytes == record.sizeBytes && record.sizeBytes > 0L) {
-                        existingRemote
-                    } else {
-                        driveClient.uploadFileWithRetry(
-                            accessToken = accessToken,
-                            parentFolderId = parentDriveId,
-                            record = record,
-                            contentResolver = applicationContext.contentResolver,
-                            onBytesTransferred = { sentBytes ->
-                                val now = SystemClock.elapsedRealtime()
-                                val elapsedSec = ((now - startElapsed) / 1000.0).coerceAtLeast(0.5)
-                                val speed = ((bytesUploaded + sentBytes) / elapsedSec).toLong()
-                                val overallPct = if (totalPlannedBytes > 0L) {
-                                    (((bytesUploaded + sentBytes).toFloat() / totalPlannedBytes.toFloat()) * 100f)
-                                        .toInt()
-                                        .coerceIn(0, 99)
+                                val uploadedInfo = if (
+                                    existingRemote != null &&
+                                    existingRemote.sizeBytes == record.sizeBytes &&
+                                    record.sizeBytes > 0L
+                                ) {
+                                    existingRemote
                                 } else {
-                                    percentStart
+                                    driveClient.uploadFileWithRetry(
+                                        accessToken = tokenSnapshot,
+                                        parentFolderId = parentDriveId,
+                                        record = record,
+                                        contentResolver = applicationContext.contentResolver,
+                                        onBytesTransferred = { sentBytes ->
+                                            val prev = lastSentForFile.getAndSet(sentBytes)
+                                            val delta = (sentBytes - prev).coerceAtLeast(0L)
+                                            val currentInFlight = inFlightBytesTotal.addAndGet(delta)
+                                            val completedSoFar = uploadedBytesTotal.get()
+                                            val totalSentNow = completedSoFar + currentInFlight
+
+                                            val now = SystemClock.elapsedRealtime()
+                                            val prevNotif = lastNotifTime.get()
+                                            if (now - prevNotif >= NOTIFICATION_THROTTLE_MS &&
+                                                lastNotifTime.compareAndSet(prevNotif, now)
+                                            ) {
+                                                val elapsedSec = ((now - startElapsed) / 1000.0).coerceAtLeast(0.4)
+                                                val speed = (totalSentNow / elapsedSec).toLong()
+                                                val done = uploadedCount.get()
+                                                val failed = failedCount.get()
+                                                val overallPct = if (totalPlannedBytes > 0L) {
+                                                    ((totalSentNow.toFloat() / totalPlannedBytes.toFloat()) * 100f)
+                                                        .toInt()
+                                                        .coerceIn(0, 99)
+                                                } else {
+                                                    ((done.toFloat() / totalToUpload.toFloat()) * 100f)
+                                                        .toInt()
+                                                        .coerceIn(0, 99)
+                                                }
+
+                                                BackupProgressHub.update(
+                                                    ActiveBackupProgress(
+                                                        phase = BackupPhase.UPLOADING,
+                                                        isRunning = true,
+                                                        currentFileName = record.fileName,
+                                                        currentFolderName = record.folderDisplayName,
+                                                        completedFiles = done,
+                                                        totalFiles = totalToUpload,
+                                                        skippedFiles = filesSkipped,
+                                                        failedFiles = failed,
+                                                        currentFileBytesSent = currentInFlight,
+                                                        currentFileBytesTotal = totalPlannedBytes,
+                                                        totalBytesUploaded = completedSoFar,
+                                                        totalBytesPlanned = totalPlannedBytes,
+                                                        bytesPerSecond = speed,
+                                                        statusMessage = "Fast sync (${MAX_PARALLEL_UPLOADS}x) • ${record.fileName}",
+                                                    ),
+                                                )
+
+                                                val speedLabel = if (speed > 0L) {
+                                                    " • ${FormatUtils.formatBytes(speed)}/s"
+                                                } else {
+                                                    ""
+                                                }
+                                                notifHelper.updateProgressNotification(
+                                                    workId = id,
+                                                    title = applicationContext.getString(
+                                                        R.string.notif_title_backing_up,
+                                                        done + 1,
+                                                        totalToUpload,
+                                                    ),
+                                                    contentText = "${record.fileName} ($overallPct%)$speedLabel",
+                                                    progressPercent = overallPct,
+                                                    indeterminate = false,
+                                                )
+                                            }
+                                        },
+                                    )
                                 }
 
+                                // Release this file's in-flight contribution and move to completed total
+                                val accountedInFlight = lastSentForFile.getAndSet(0L)
+                                inFlightBytesTotal.addAndGet(-accountedInFlight)
+                                val totalDoneBytes = uploadedBytesTotal.addAndGet(record.sizeBytes.coerceAtLeast(0L))
+                                val doneNow = uploadedCount.incrementAndGet()
+
+                                fileDao.upsertFile(
+                                    record.copy(
+                                        status = BackupFileStatus.BACKED_UP.name,
+                                        driveFileId = uploadedInfo.id,
+                                        driveWebViewLink = uploadedInfo.webViewLink,
+                                        uploadedAt = System.currentTimeMillis(),
+                                        errorMessage = null,
+                                    ),
+                                )
+
+                                // Update folder counter every 5 files (and on completion) to keep DB fast
+                                val folderCounter = folderStatCounters.computeIfAbsent(record.folderUri) { AtomicInteger(0) }
+                                if (folderCounter.incrementAndGet() % 5 == 0 || fileIndex == totalToUpload) {
+                                    val updatedBackedUp = fileDao.countBackedUpForFolder(record.folderUri)
+                                    folderDao.getFolderByUri(record.folderUri)?.let { folder ->
+                                        folderDao.updateFolder(folder.copy(backedUpFiles = updatedBackedUp))
+                                    }
+                                }
+
+                                val elapsedSec = ((SystemClock.elapsedRealtime() - startElapsed) / 1000.0).coerceAtLeast(0.4)
+                                val speedNow = ((totalDoneBytes + inFlightBytesTotal.get().coerceAtLeast(0L)) / elapsedSec).toLong()
                                 BackupProgressHub.update(
                                     ActiveBackupProgress(
                                         phase = BackupPhase.UPLOADING,
                                         isRunning = true,
                                         currentFileName = record.fileName,
                                         currentFolderName = record.folderDisplayName,
-                                        completedFiles = filesUploaded,
+                                        completedFiles = doneNow,
                                         totalFiles = totalToUpload,
                                         skippedFiles = filesSkipped,
-                                        failedFiles = filesFailed,
-                                        currentFileBytesSent = sentBytes,
-                                        currentFileBytesTotal = record.sizeBytes,
-                                        totalBytesUploaded = bytesUploaded,
+                                        failedFiles = failedCount.get(),
+                                        currentFileBytesSent = inFlightBytesTotal.get().coerceAtLeast(0L),
+                                        currentFileBytesTotal = totalPlannedBytes,
+                                        totalBytesUploaded = totalDoneBytes,
                                         totalBytesPlanned = totalPlannedBytes,
-                                        bytesPerSecond = speed,
-                                        statusMessage = "Uploading ${record.fileName}…",
+                                        bytesPerSecond = speedNow,
+                                        statusMessage = "Fast sync (${MAX_PARALLEL_UPLOADS}x) • $doneNow/$totalToUpload done",
                                     ),
                                 )
-
-                                if (now - lastNotifTime >= NOTIFICATION_THROTTLE_MS) {
-                                    lastNotifTime = now
-                                    val sizeLabel = if (record.sizeBytes > 0L) {
-                                        "${FormatUtils.formatBytes(sentBytes)} / ${FormatUtils.formatBytes(record.sizeBytes)}"
-                                    } else {
-                                        FormatUtils.formatBytes(sentBytes)
-                                    }
-                                    notifHelper.updateProgressNotification(
-                                        workId = id,
-                                        title = applicationContext.getString(R.string.notif_title_backing_up, fileIndex, totalToUpload),
-                                        contentText = "${record.fileName} • $sizeLabel ($overallPct%)",
-                                        progressPercent = overallPct,
-                                        indeterminate = false,
-                                    )
+                            } catch (e: DriveUnauthorizedException) {
+                                val accounted = lastSentForFile.getAndSet(0L)
+                                inFlightBytesTotal.addAndGet(-accounted)
+                                val refreshedToken = tokenMutex.withLock {
+                                    authHelper.clearCachedToken(accessToken)
+                                    val next = authHelper.getSilentAccessToken(prefs.connectedEmail)
+                                    if (!next.isNullOrBlank()) accessToken = next
+                                    next
                                 }
-                            },
-                        )
+                                if (refreshedToken.isNullOrBlank()) {
+                                    fileDao.updateStatus(record.localKey, BackupFileStatus.FAILED.name, e.message)
+                                    notifHelper.postAuthRequiredNotification()
+                                    throw e
+                                }
+                                fileDao.updateStatus(record.localKey, BackupFileStatus.PENDING.name, "Session refreshed; will retry.")
+                                failedCount.incrementAndGet()
+                            } catch (e: CancellationException) {
+                                val accounted = lastSentForFile.getAndSet(0L)
+                                inFlightBytesTotal.addAndGet(-accounted)
+                                fileDao.updateStatus(record.localKey, BackupFileStatus.PENDING.name, null)
+                                throw e
+                            } catch (e: Exception) {
+                                val accounted = lastSentForFile.getAndSet(0L)
+                                inFlightBytesTotal.addAndGet(-accounted)
+                                Log.w(TAG, "Failed uploading ${record.fileName}: ${e.javaClass.simpleName}: ${e.message}")
+                                fileDao.upsertFile(
+                                    record.copy(
+                                        status = BackupFileStatus.FAILED.name,
+                                        errorMessage = e.message?.take(140) ?: "Upload error",
+                                        retryCount = record.retryCount + 1,
+                                    ),
+                                )
+                                failedCount.incrementAndGet()
+                            }
+                        }
                     }
+                }.awaitAll()
+            }
 
-                    fileDao.upsertFile(
-                        record.copy(
-                            status = BackupFileStatus.BACKED_UP.name,
-                            driveFileId = uploadedInfo.id,
-                            driveWebViewLink = uploadedInfo.webViewLink,
-                            uploadedAt = System.currentTimeMillis(),
-                            errorMessage = null,
-                        ),
-                    )
-                    filesUploaded++
-                    bytesUploaded += record.sizeBytes.coerceAtLeast(0L)
-
-                    val updatedBackedUp = fileDao.countBackedUpForFolder(record.folderUri)
-                    folderDao.getFolderByUri(record.folderUri)?.let { folder ->
-                        folderDao.updateFolder(folder.copy(backedUpFiles = updatedBackedUp))
-                    }
-                } catch (e: DriveUnauthorizedException) {
-                    authHelper.clearCachedToken(accessToken)
-                    val refreshedToken = authHelper.getSilentAccessToken(prefs.connectedEmail)
-                    if (refreshedToken.isNullOrBlank()) {
-                        fileDao.updateStatus(record.localKey, BackupFileStatus.FAILED.name, e.message)
-                        notifHelper.postAuthRequiredNotification()
-                        throw e
-                    }
-                    accessToken = refreshedToken
-                    fileDao.updateStatus(record.localKey, BackupFileStatus.PENDING.name, "Session refreshed; will retry.")
-                    filesFailed++
-                } catch (e: CancellationException) {
-                    fileDao.updateStatus(record.localKey, BackupFileStatus.PENDING.name, null)
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed uploading ${record.fileName}: ${e.javaClass.simpleName}: ${e.message}")
-                    fileDao.upsertFile(
-                        record.copy(
-                            status = BackupFileStatus.FAILED.name,
-                            errorMessage = e.message?.take(140) ?: "Upload error",
-                            retryCount = record.retryCount + 1,
-                        ),
-                    )
-                    filesFailed++
+            // Final exact backed-up counts for every touched folder
+            for (folderUri in sortedQueue.map { it.folderUri }.toSet()) {
+                val updatedBackedUp = fileDao.countBackedUpForFolder(folderUri)
+                folderDao.getFolderByUri(folderUri)?.let { folder ->
+                    folderDao.updateFolder(folder.copy(backedUpFiles = updatedBackedUp))
                 }
             }
+
+            filesUploaded = uploadedCount.get()
+            filesFailed = failedCount.get()
+            bytesUploaded = uploadedBytesTotal.get()
 
             // Refresh Drive storage quota after backup
             runCatching {

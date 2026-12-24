@@ -73,9 +73,15 @@ class BackupScheduler(private val context: Context) {
             .setInputData(workDataOf(*dataBuilder.toTypedArray()))
             .build()
 
+        val policy = if (BackupProgressHub.progress.value.isRunning) {
+            ExistingWorkPolicy.KEEP
+        } else {
+            ExistingWorkPolicy.REPLACE
+        }
+
         workManager.enqueueUniqueWork(
             UNIQUE_MANUAL_WORK,
-            ExistingWorkPolicy.KEEP,
+            policy,
             request,
         )
     }

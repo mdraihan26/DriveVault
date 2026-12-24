@@ -1,10 +1,18 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -51,11 +59,16 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalInspectionMode
@@ -185,44 +198,169 @@ fun HomeScreen(
                 }
             }
 
-            // Hero Banner Card with generated 3D artwork + animated Circular Health Gauge
+            // Animated Hero Banner Card with floating 3D artwork, flowing sync particles & pulsing live gauge
             item {
+                val heroTransition = rememberInfiniteTransition(label = "hero_vault_motion")
+                val bgScale by heroTransition.animateFloat(
+                    initialValue = 1.04f,
+                    targetValue = 1.11f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(durationMillis = 7000, easing = FastOutSlowInEasing),
+                        repeatMode = RepeatMode.Reverse,
+                    ),
+                    label = "hero_bg_scale",
+                )
+                val bgShiftX by heroTransition.animateFloat(
+                    initialValue = -10f,
+                    targetValue = 10f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(durationMillis = 8500, easing = FastOutSlowInEasing),
+                        repeatMode = RepeatMode.Reverse,
+                    ),
+                    label = "hero_bg_shift_x",
+                )
+                val streamProgress by heroTransition.animateFloat(
+                    initialValue = 0f,
+                    targetValue = 1f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(
+                            durationMillis = if (activeProgress.isRunning) 1600 else 3800,
+                            easing = LinearEasing,
+                        ),
+                        repeatMode = RepeatMode.Restart,
+                    ),
+                    label = "hero_stream_progress",
+                )
+                val pulseScale by heroTransition.animateFloat(
+                    initialValue = 0.85f,
+                    targetValue = 1.35f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(
+                            durationMillis = if (activeProgress.isRunning) 650 else 1350,
+                            easing = FastOutSlowInEasing,
+                        ),
+                        repeatMode = RepeatMode.Reverse,
+                    ),
+                    label = "hero_dot_pulse",
+                )
+                val haloAlpha by heroTransition.animateFloat(
+                    initialValue = 0.14f,
+                    targetValue = if (activeProgress.isRunning) 0.45f else 0.28f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(
+                            durationMillis = if (activeProgress.isRunning) 900 else 2200,
+                            easing = FastOutSlowInEasing,
+                        ),
+                        repeatMode = RepeatMode.Reverse,
+                    ),
+                    label = "hero_gauge_halo",
+                )
+                val isSyncingNow = activeProgress.isRunning
+                val isAutoActive = prefs.autoBackupEnabled && prefs.isAccountConnected
+
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(26.dp),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
                 ) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .aspectRatio(16f / 9f),
+                            .aspectRatio(16f / 9f)
+                            .clip(RoundedCornerShape(26.dp)),
                     ) {
+                        // Gentle floating/breathing background artwork
                         AsyncImage(
                             model = R.drawable.img_drive_vault_hero,
                             contentDescription = stringResource(R.string.cd_hero_banner),
                             placeholder = previewHeroPainter,
                             error = previewHeroPainter,
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    scaleX = bgScale
+                                    scaleY = bgScale
+                                    translationX = bgShiftX
+                                },
                             contentScale = ContentScale.Crop,
                         )
-                        // Rich cobalt scrim on left for guaranteed high contrast
+                        // Rich cobalt scrim on left for crisp high-contrast text
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .background(
                                     Brush.horizontalGradient(
                                         colorStops = arrayOf(
-                                            0.0f to CobaltDark.copy(alpha = 0.92f),
-                                            0.55f to CobaltDark.copy(alpha = 0.68f),
-                                            1.0f to CobaltDark.copy(alpha = 0.15f),
+                                            0.0f to CobaltDark.copy(alpha = 0.94f),
+                                            0.55f to CobaltDark.copy(alpha = 0.72f),
+                                            1.0f to CobaltDark.copy(alpha = 0.18f),
                                         ),
                                     ),
                                 ),
                         )
+                        // Animated flowing sync streams & glowing upload orbs from phone to cloud
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val w = size.width
+                            val h = size.height
+                            val start = Offset(w * 0.44f, h * 0.80f)
+                            val ctrl1 = Offset(w * 0.60f, h * 0.72f)
+                            val ctrl2 = Offset(w * 0.64f, h * 0.34f)
+                            val end = Offset(w * 0.84f, h * 0.30f)
+
+                            val path = Path().apply {
+                                moveTo(start.x, start.y)
+                                cubicTo(ctrl1.x, ctrl1.y, ctrl2.x, ctrl2.y, end.x, end.y)
+                            }
+                            drawPath(
+                                path = path,
+                                color = GlacierTealBright.copy(alpha = if (isSyncingNow) 0.35f else 0.16f),
+                                style = Stroke(width = 2.5f),
+                            )
+
+                            val particleCount = 5
+                            for (i in 0 until particleCount) {
+                                val t = (streamProgress + i.toFloat() / particleCount) % 1f
+                                val inv = 1f - t
+                                val x = inv * inv * inv * start.x +
+                                    3f * inv * inv * t * ctrl1.x +
+                                    3f * inv * t * t * ctrl2.x +
+                                    t * t * t * end.x
+                                val y = inv * inv * inv * start.y +
+                                    3f * inv * inv * t * ctrl1.y +
+                                    3f * inv * t * t * ctrl2.y +
+                                    t * t * t * end.y
+                                val fade = kotlin.math.sin(t * Math.PI).toFloat().coerceIn(0f, 1f)
+                                drawCircle(
+                                    color = GlacierTealBright.copy(alpha = fade * if (isSyncingNow) 0.95f else 0.65f),
+                                    radius = if (isSyncingNow) 7f else 5f,
+                                    center = Offset(x, y),
+                                )
+                                drawCircle(
+                                    color = Color.White.copy(alpha = fade * 0.8f),
+                                    radius = 2.5f,
+                                    center = Offset(x, y),
+                                )
+                            }
+
+                            // Subtle ambient shimmer beam across card
+                            val beamX = (streamProgress * 1.4f - 0.2f) * w
+                            drawRect(
+                                brush = Brush.horizontalGradient(
+                                    colors = listOf(
+                                        Color.Transparent,
+                                        Color.White.copy(alpha = if (isSyncingNow) 0.10f else 0.05f),
+                                        Color.Transparent,
+                                    ),
+                                    startX = beamX - w * 0.18f,
+                                    endX = beamX + w * 0.18f,
+                                ),
+                            )
+                        }
+
                         Row(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(18.dp),
+                                .padding(horizontal = 20.dp, vertical = 18.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
@@ -231,7 +369,7 @@ fun HomeScreen(
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Surface(
-                                    color = if (prefs.autoBackupEnabled && prefs.isAccountConnected) {
+                                    color = if (isAutoActive) {
                                         GlacierTealBright.copy(alpha = 0.24f)
                                     } else {
                                         Color.White.copy(alpha = 0.18f)
@@ -241,14 +379,20 @@ fun HomeScreen(
                                     Row(
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .size(7.dp)
+                                                .size(8.dp)
+                                                .graphicsLayer {
+                                                    if (isAutoActive || isSyncingNow) {
+                                                        scaleX = pulseScale
+                                                        scaleY = pulseScale
+                                                    }
+                                                }
                                                 .clip(CircleShape)
                                                 .background(
-                                                    if (prefs.autoBackupEnabled && prefs.isAccountConnected) {
+                                                    if (isAutoActive || isSyncingNow) {
                                                         GlacierTealBright
                                                     } else {
                                                         Color.White.copy(alpha = 0.8f)
@@ -256,10 +400,10 @@ fun HomeScreen(
                                                 ),
                                         )
                                         Text(
-                                            text = if (prefs.autoBackupEnabled && prefs.isAccountConnected) {
-                                                stringResource(R.string.hero_badge_auto_on)
-                                            } else {
-                                                stringResource(R.string.hero_badge_auto_off)
+                                            text = when {
+                                                isSyncingNow -> "SYNCING FAST"
+                                                isAutoActive -> stringResource(R.string.hero_badge_auto_on)
+                                                else -> stringResource(R.string.hero_badge_auto_off)
                                             },
                                             style = MaterialTheme.typography.labelSmall.copy(color = Color.White),
                                         )
@@ -280,23 +424,44 @@ fun HomeScreen(
                                         stringResource(R.string.hero_subtitle)
                                     },
                                     style = MaterialTheme.typography.bodySmall.copy(
-                                        color = Color.White.copy(alpha = 0.88f),
+                                        color = Color.White.copy(alpha = 0.90f),
                                         fontFamily = if (stats.totalFiles > 0) JetBrainsMono else MaterialTheme.typography.bodySmall.fontFamily,
                                     ),
                                     maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
 
-                            Spacer(modifier = Modifier.width(12.dp))
+                            Spacer(modifier = Modifier.width(14.dp))
 
                             val pct = (stats.syncedRatio * 100).toInt()
-                            CircularHealthGauge(
-                                progress = stats.syncedRatio,
-                                size = 86.dp,
-                                progressColor = GlacierTealBright,
-                                centerLabel = "$pct%",
-                                centerSublabel = "SAFE",
-                            )
+                            Box(contentAlignment = Alignment.Center) {
+                                // Breathing halo behind the circular gauge
+                                Box(
+                                    modifier = Modifier
+                                        .size(96.dp)
+                                        .graphicsLayer {
+                                            scaleX = 0.96f + (haloAlpha * 0.25f)
+                                            scaleY = 0.96f + (haloAlpha * 0.25f)
+                                        }
+                                        .clip(CircleShape)
+                                        .background(
+                                            Brush.radialGradient(
+                                                colors = listOf(
+                                                    GlacierTealBright.copy(alpha = haloAlpha),
+                                                    Color.Transparent,
+                                                ),
+                                            ),
+                                        ),
+                                )
+                                CircularHealthGauge(
+                                    progress = stats.syncedRatio,
+                                    size = 86.dp,
+                                    progressColor = GlacierTealBright,
+                                    centerLabel = "$pct%",
+                                    centerSublabel = if (isSyncingNow) "LIVE" else "SAFE",
+                                )
+                            }
                         }
                     }
                 }

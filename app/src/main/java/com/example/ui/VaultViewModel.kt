@@ -253,6 +253,7 @@ class VaultViewModel(
                 _events.emit(VaultUiEvent.ShowMessage("Added ${addedFolders.size} items. Scanning…"))
                 addedFolders.forEach { scanSingleFolder(it) }
             }
+            maybeAutoStartBackup()
         }
     }
 
@@ -286,6 +287,7 @@ class VaultViewModel(
                 _events.emit(VaultUiEvent.ShowMessage("Added ${added.size} selected items."))
                 added.forEach { scanSingleFolder(it) }
             }
+            maybeAutoStartBackup()
         }
     }
 
@@ -314,6 +316,15 @@ class VaultViewModel(
             folderDao.upsertFolder(folder)
             _events.emit(VaultUiEvent.ShowMessage("Added entire Internal Storage. Scanning all folders…"))
             scanSingleFolder(folder)
+            maybeAutoStartBackup()
+        }
+    }
+
+    private suspend fun maybeAutoStartBackup() {
+        val prefs = prefsRepo.getSnapshot()
+        if (prefs.isAccountConnected && prefs.autoBackupEnabled) {
+            scheduler.triggerBackupNow()
+            _events.emit(VaultUiEvent.ShowMessage("Fast backup started! Check notification bar for live speed."))
         }
     }
 
@@ -480,6 +491,7 @@ class VaultViewModel(
             folderDao.upsertFolder(folder)
             _events.emit(VaultUiEvent.ShowMessage("Added \"$displayName\". Scanning files…"))
             scanSingleFolder(folder)
+            maybeAutoStartBackup()
         }
     }
 

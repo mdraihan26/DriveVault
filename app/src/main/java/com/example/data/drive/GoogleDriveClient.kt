@@ -5,7 +5,11 @@ import android.net.Uri
 import com.example.data.local.BackupFileRecordEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -19,6 +23,7 @@ import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class GoogleAccountProfile(
@@ -45,26 +50,41 @@ class DriveApiException(val httpCode: Int, message: String) : IOException(messag
 class GoogleDriveClient {
 
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .dispatcher(
+            Dispatcher().apply {
+                maxRequests = 16
+                maxRequestsPerHost = 8
+            },
+        )
+        .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
         .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
-        .writeTimeout(120, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
+        .writeTimeout(180, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
     private val jsonMediaType: MediaType = "application/json; charset=UTF-8".toMediaType()
     private val folderMimeType = "application/vnd.google-apps.folder"
-    private val folderCache = mutableMapOf<String, String>()
+    private val folderCache = ConcurrentHashMap<String, String>()
+    private val folderLocks = ConcurrentHashMap<String, Mutex>()
+    private val remoteFilesCache = ConcurrentHashMap<String, Map<String, DriveFileInfo>>()
+    private val remoteListLocks = ConcurrentHashMap<String, Mutex>()
 
     companion object {
         private const val MULTIPART_THRESHOLD_BYTES = 5L * 1024L * 1024L // 5 MB
         private const val DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
         private const val DRIVE_UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3"
         private const val USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo"
-        private const val STREAM_BUFFER_SIZE = 32 * 1024
+        private const val STREAM_BUFFER_SIZE = 256 * 1024 // 256 KB for fast Wi-Fi/5G uploads
     }
 
     fun clearFolderCache() {
-        synchronized(folderCache) { folderCache.clear() }
+        folderCache.clear()
+        remoteFilesCache.clear()
+    }
+
+    fun clearRemoteFilesCache() {
+        remoteFilesCache.clear()
     }
 
     suspend fun fetchUserInfo(accessToken: String): GoogleAccountProfile = withContext(Dispatchers.IO) {
@@ -142,56 +162,59 @@ class GoogleDriveClient {
     ): String = withContext(Dispatchers.IO) {
         val cleanName = folderName.trim().ifBlank { "DriveVault Backup" }
         val cacheKey = "${parentId ?: "root"}::$cleanName"
-        synchronized(folderCache) {
+        folderCache[cacheKey]?.let { return@withContext it }
+
+        val keyMutex = folderLocks.computeIfAbsent(cacheKey) { Mutex() }
+        keyMutex.withLock {
             folderCache[cacheKey]?.let { return@withContext it }
-        }
 
-        val escapedName = escapeDriveQueryValue(cleanName)
-        val parentClause = if (parentId != null) {
-            " and '${escapeDriveQueryValue(parentId)}' in parents"
-        } else {
-            " and 'root' in parents"
-        }
-        val query = "mimeType = '$folderMimeType' and name = '$escapedName' and trashed = false$parentClause"
-        val encodedQuery = URLEncoder.encode(query, Charsets.UTF_8.name())
-
-        val searchReq = Request.Builder()
-            .url("$DRIVE_API_BASE/files?q=$encodedQuery&fields=files(id,name)&pageSize=1&spaces=drive")
-            .header("Authorization", "Bearer $accessToken")
-            .get()
-            .build()
-
-        httpClient.newCall(searchReq).execute().use { response ->
-            val body = response.body?.string().orEmpty()
-            handleHttpError(response.code, body)
-            val files = JSONObject(body).optJSONArray("files")
-            if (files != null && files.length() > 0) {
-                val existingId = files.getJSONObject(0).getString("id")
-                synchronized(folderCache) { folderCache[cacheKey] = existingId }
-                return@withContext existingId
+            val escapedName = escapeDriveQueryValue(cleanName)
+            val parentClause = if (parentId != null) {
+                " and '${escapeDriveQueryValue(parentId)}' in parents"
+            } else {
+                " and 'root' in parents"
             }
-        }
+            val query = "mimeType = '$folderMimeType' and name = '$escapedName' and trashed = false$parentClause"
+            val encodedQuery = URLEncoder.encode(query, Charsets.UTF_8.name())
 
-        val metadata = JSONObject().apply {
-            put("name", cleanName)
-            put("mimeType", folderMimeType)
-            if (parentId != null) {
-                put("parents", org.json.JSONArray().put(parentId))
+            val searchReq = Request.Builder()
+                .url("$DRIVE_API_BASE/files?q=$encodedQuery&fields=files(id,name)&pageSize=1&spaces=drive")
+                .header("Authorization", "Bearer $accessToken")
+                .get()
+                .build()
+
+            httpClient.newCall(searchReq).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                handleHttpError(response.code, body)
+                val files = JSONObject(body).optJSONArray("files")
+                if (files != null && files.length() > 0) {
+                    val existingId = files.getJSONObject(0).getString("id")
+                    folderCache[cacheKey] = existingId
+                    return@withContext existingId
+                }
             }
-        }
 
-        val createReq = Request.Builder()
-            .url("$DRIVE_API_BASE/files?fields=id,name")
-            .header("Authorization", "Bearer $accessToken")
-            .post(metadata.toString().toRequestBodyWithType(jsonMediaType))
-            .build()
+            val metadata = JSONObject().apply {
+                put("name", cleanName)
+                put("mimeType", folderMimeType)
+                if (parentId != null) {
+                    put("parents", org.json.JSONArray().put(parentId))
+                }
+            }
 
-        httpClient.newCall(createReq).execute().use { response ->
-            val body = response.body?.string().orEmpty()
-            handleHttpError(response.code, body)
-            val newId = JSONObject(body).getString("id")
-            synchronized(folderCache) { folderCache[cacheKey] = newId }
-            newId
+            val createReq = Request.Builder()
+                .url("$DRIVE_API_BASE/files?fields=id,name")
+                .header("Authorization", "Bearer $accessToken")
+                .post(metadata.toString().toRequestBodyWithType(jsonMediaType))
+                .build()
+
+            httpClient.newCall(createReq).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                handleHttpError(response.code, body)
+                val newId = JSONObject(body).getString("id")
+                folderCache[cacheKey] = newId
+                newId
+            }
         }
     }
 
@@ -214,39 +237,74 @@ class GoogleDriveClient {
         return currentId
     }
 
+    /**
+     * Fetches existing files inside a Drive folder in one batched query (cached per backup run),
+     * avoiding hundreds of individual per-file search requests during large backups.
+     */
+    suspend fun getCachedFolderFiles(
+        accessToken: String,
+        parentFolderId: String,
+    ): Map<String, DriveFileInfo> = withContext(Dispatchers.IO) {
+        remoteFilesCache[parentFolderId]?.let { return@withContext it }
+
+        val lock = remoteListLocks.computeIfAbsent(parentFolderId) { Mutex() }
+        lock.withLock {
+            remoteFilesCache[parentFolderId]?.let { return@withContext it }
+
+            val result = mutableMapOf<String, DriveFileInfo>()
+            val escapedParent = escapeDriveQueryValue(parentFolderId)
+            val query = "'$escapedParent' in parents and mimeType != '$folderMimeType' and trashed = false"
+            val encodedQuery = URLEncoder.encode(query, Charsets.UTF_8.name())
+            var pageToken: String? = null
+            var pages = 0
+
+            while (pages < 5) {
+                pages++
+                val tokenClause = if (!pageToken.isNullOrBlank()) {
+                    "&pageToken=${URLEncoder.encode(pageToken, Charsets.UTF_8.name())}"
+                } else {
+                    ""
+                }
+                val req = Request.Builder()
+                    .url("$DRIVE_API_BASE/files?q=$encodedQuery&fields=nextPageToken,files(id,name,webViewLink,size)&pageSize=1000&spaces=drive$tokenClause")
+                    .header("Authorization", "Bearer $accessToken")
+                    .get()
+                    .build()
+
+                httpClient.newCall(req).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    handleHttpError(response.code, body)
+                    val root = JSONObject(body)
+                    val files = root.optJSONArray("files")
+                    if (files != null) {
+                        for (i in 0 until files.length()) {
+                            val obj = files.getJSONObject(i)
+                            val name = obj.optString("name")
+                            if (name.isNotBlank()) {
+                                result[name] = DriveFileInfo(
+                                    id = obj.getString("id"),
+                                    name = name,
+                                    webViewLink = obj.optString("webViewLink").takeIf { it.isNotBlank() },
+                                    sizeBytes = obj.optString("size").toLongOrNull() ?: 0L,
+                                )
+                            }
+                        }
+                    }
+                    pageToken = root.optString("nextPageToken").takeIf { it.isNotBlank() }
+                }
+                if (pageToken == null) break
+            }
+
+            remoteFilesCache[parentFolderId] = result
+            result
+        }
+    }
+
     suspend fun findExistingFile(
         accessToken: String,
         fileName: String,
         parentFolderId: String,
-    ): DriveFileInfo? = withContext(Dispatchers.IO) {
-        val escapedName = escapeDriveQueryValue(fileName)
-        val escapedParent = escapeDriveQueryValue(parentFolderId)
-        val query = "name = '$escapedName' and '$escapedParent' in parents and trashed = false"
-        val encodedQuery = URLEncoder.encode(query, Charsets.UTF_8.name())
-
-        val req = Request.Builder()
-            .url("$DRIVE_API_BASE/files?q=$encodedQuery&fields=files(id,name,webViewLink,size)&pageSize=1&spaces=drive")
-            .header("Authorization", "Bearer $accessToken")
-            .get()
-            .build()
-
-        httpClient.newCall(req).execute().use { response ->
-            val body = response.body?.string().orEmpty()
-            handleHttpError(response.code, body)
-            val files = JSONObject(body).optJSONArray("files")
-            if (files != null && files.length() > 0) {
-                val obj = files.getJSONObject(0)
-                DriveFileInfo(
-                    id = obj.getString("id"),
-                    name = obj.optString("name", fileName),
-                    webViewLink = obj.optString("webViewLink").takeIf { it.isNotBlank() },
-                    sizeBytes = obj.optString("size").toLongOrNull() ?: 0L,
-                )
-            } else {
-                null
-            }
-        }
-    }
+    ): DriveFileInfo? = getCachedFolderFiles(accessToken, parentFolderId)[fileName]
 
     suspend fun uploadFileWithRetry(
         accessToken: String,

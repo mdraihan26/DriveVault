@@ -16,6 +16,11 @@
     <!-- Resume scheduled automatic backups after device restart -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
+    <!-- Full internal storage access (Android 11+) so users can back up the entire storage root including all subfolders -->
+    <uses-permission
+        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
+
     <application
         android:name=".DriveVaultApp"
         android:allowBackup="false"

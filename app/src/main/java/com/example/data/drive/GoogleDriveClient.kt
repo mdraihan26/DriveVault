@@ -14,7 +14,10 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okio.BufferedSink
 import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
@@ -322,8 +325,7 @@ class GoogleDriveClient {
                 sink.write(headerPart)
                 var totalSent = 0L
                 val buffer = ByteArray(STREAM_BUFFER_SIZE)
-                val inputStream = contentResolver.openInputStream(fileUri)
-                    ?: throw IOException("Cannot open file stream for ${record.fileName}")
+                val inputStream = openRecordInputStream(contentResolver, fileUri, record.fileName)
                 inputStream.use { input ->
                     while (true) {
                         val read = input.read(buffer)
@@ -401,8 +403,7 @@ class GoogleDriveClient {
             override fun writeTo(sink: BufferedSink) {
                 var totalSent = 0L
                 val buffer = ByteArray(STREAM_BUFFER_SIZE)
-                val inputStream = contentResolver.openInputStream(fileUri)
-                    ?: throw IOException("Cannot open file stream for ${record.fileName}")
+                val inputStream = openRecordInputStream(contentResolver, fileUri, record.fileName)
                 inputStream.use { input ->
                     while (true) {
                         val read = input.read(buffer)
@@ -427,6 +428,23 @@ class GoogleDriveClient {
             handleHttpError(response.code, respBody)
             parseDriveFileInfo(respBody, record.fileName, record.sizeBytes)
         }
+    }
+
+    private fun openRecordInputStream(
+        contentResolver: ContentResolver,
+        uri: Uri,
+        fileName: String,
+    ): InputStream {
+        if (uri.scheme == "file") {
+            val path = uri.path ?: throw IOException("Invalid file path for $fileName")
+            val file = File(path)
+            if (!file.exists() || !file.canRead()) {
+                throw IOException("Cannot read file $fileName")
+            }
+            return FileInputStream(file)
+        }
+        return contentResolver.openInputStream(uri)
+            ?: throw IOException("Cannot open file stream for $fileName")
     }
 
     private fun parseDriveFileInfo(jsonStr: String, fallbackName: String, fallbackSize: Long): DriveFileInfo {

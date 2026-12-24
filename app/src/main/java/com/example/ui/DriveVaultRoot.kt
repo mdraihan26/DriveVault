@@ -10,6 +10,7 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -72,6 +73,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.example.R
+import com.example.data.storage.StorageScanner
 import com.example.ui.screens.FilesScreen
 import com.example.ui.screens.FoldersScreen
 import com.example.ui.screens.HomeScreen
@@ -114,6 +116,7 @@ fun DriveVaultRoot(
     val isConnectingAccount by viewModel.isConnectingAccount.collectAsStateWithLifecycle()
     val isScanningFolders by viewModel.isScanningFolders.collectAsStateWithLifecycle()
     val hasNotificationPermission by viewModel.hasNotificationPermission.collectAsStateWithLifecycle()
+    val hasAllFilesAccess by viewModel.hasAllFilesAccess.collectAsStateWithLifecycle()
     val availableUpdate by viewModel.availableUpdate.collectAsStateWithLifecycle()
     val isCheckingUpdate by viewModel.isCheckingUpdate.collectAsStateWithLifecycle()
 
@@ -168,10 +171,11 @@ fun DriveVaultRoot(
         }
     }
 
-    // Re-check notification permission when returning from system settings
+    // Re-check notification & All Files Access permissions when returning from system settings
     LaunchedEffect(lifecycleOwner) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             viewModel.refreshNotificationPermission()
+            viewModel.refreshAllFilesAccess()
         }
     }
 
@@ -202,6 +206,24 @@ fun DriveVaultRoot(
                     }.onFailure {
                         // Fallback directly to Google Identity AuthorizationClient if picker unavailable
                         viewModel.connectGoogleDrive(activity)
+                    }
+                }
+                is VaultUiEvent.RequestAllFilesAccess -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        val appSettings = Intent(
+                            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                            Uri.parse("package:${context.packageName}"),
+                        )
+                        val fallback = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                        runCatching {
+                            context.startActivity(appSettings)
+                        }.recoverCatching {
+                            context.startActivity(fallback)
+                        }.onFailure {
+                            snackbarHostState.showSnackbar("Open Settings → Apps → DriveVault → All files access.")
+                        }
+                    } else {
+                        snackbarHostState.showSnackbar("Use Add Folder to choose storage directories on this Android version.")
                     }
                 }
                 is VaultUiEvent.ShowOAuthSetupHelp -> {
@@ -322,6 +344,11 @@ fun DriveVaultRoot(
                         VaultTab.FOLDERS -> FoldersScreen(
                             folders = folders,
                             isScanning = isScanningFolders,
+                            hasAllFilesAccess = hasAllFilesAccess,
+                            hasEntireStorageSelected = folders.any {
+                                StorageScanner.extractLocalDirPath(it.treeUri) != null
+                            },
+                            onSelectEntireStorage = { viewModel.selectEntireInternalStorage() },
                             onAddFolder = { folderPickerLauncher.launch(null) },
                             onToggleFolder = { folder, enabled -> viewModel.toggleFolderEnabled(folder, enabled) },
                             onScanFolder = { folder -> viewModel.scanFolder(folder) },

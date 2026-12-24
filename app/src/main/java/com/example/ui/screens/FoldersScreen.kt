@@ -55,11 +55,16 @@ import com.example.R
 import com.example.data.local.WatchedFolderEntity
 import com.example.ui.FormatUtils
 import com.example.ui.theme.JetBrainsMono
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.PhoneAndroid
 
 @Composable
 fun FoldersScreen(
     folders: List<WatchedFolderEntity>,
     isScanning: Boolean,
+    hasAllFilesAccess: Boolean,
+    hasEntireStorageSelected: Boolean,
+    onSelectEntireStorage: () -> Unit,
     onAddFolder: () -> Unit,
     onToggleFolder: (WatchedFolderEntity, Boolean) -> Unit,
     onScanFolder: (WatchedFolderEntity) -> Unit,
@@ -115,6 +120,91 @@ fun FoldersScreen(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Add")
+                    }
+                }
+            }
+
+            // One-tap Entire Internal Storage selection card (bypasses Android 11+ SAF root block)
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (hasEntireStorageSelected) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.primaryContainer
+                        },
+                    ),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (hasEntireStorageSelected) {
+                                    Icons.Rounded.CheckCircle
+                                } else {
+                                    Icons.Rounded.PhoneAndroid
+                                },
+                                contentDescription = "Entire internal storage",
+                                tint = if (hasEntireStorageSelected) {
+                                    MaterialTheme.colorScheme.secondary
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
+                                modifier = Modifier.size(28.dp),
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (hasEntireStorageSelected) {
+                                        "Entire Internal Storage Active"
+                                    } else {
+                                        "Back Up Entire Internal Storage"
+                                    },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = if (hasEntireStorageSelected) {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    },
+                                )
+                                Text(
+                                    text = if (hasEntireStorageSelected) {
+                                        "Every folder and subfolder (DCIM, Documents, Download, Music, custom folders) is included automatically."
+                                    } else {
+                                        "Skip Android's \"Can't use this folder\" restriction — allow All Files Access once to select all folders together."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (hasEntireStorageSelected) {
+                                        MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+                                    } else {
+                                        MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                                    },
+                                )
+                            }
+                        }
+                        if (!hasEntireStorageSelected) {
+                            Button(
+                                onClick = onSelectEntireStorage,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("select_entire_storage_button"),
+                            ) {
+                                Text(
+                                    if (hasAllFilesAccess) {
+                                        "Add Entire Internal Storage"
+                                    } else {
+                                        "Allow & Select Entire Storage"
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
             }

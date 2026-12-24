@@ -18,6 +18,7 @@ import com.example.data.local.BackupFileStatus
 import com.example.data.local.BackupPreferences
 import com.example.data.local.BackupSessionLogEntity
 import com.example.data.local.WatchedFolderEntity
+import com.example.data.storage.StorageScanner
 import com.example.update.AppUpdateChecker
 import com.example.update.AppUpdateInfo
 import kotlinx.coroutines.Dispatchers
@@ -45,6 +46,7 @@ sealed interface VaultUiEvent {
     data class LaunchAuthResolution(val pendingIntent: PendingIntent) : VaultUiEvent
     data class LaunchLegacyConsent(val intent: Intent) : VaultUiEvent
     data class LaunchAccountPicker(val intent: Intent) : VaultUiEvent
+    data object RequestAllFilesAccess : VaultUiEvent
     data class ShowOAuthSetupHelp(
         val statusCode: Int?,
         val message: String,
@@ -113,6 +115,11 @@ class VaultViewModel(
     private val _hasNotificationPermission = MutableStateFlow(notifHelper.hasNotificationPermission())
     val hasNotificationPermission: StateFlow<Boolean> = _hasNotificationPermission.asStateFlow()
 
+    private val _hasAllFilesAccess = MutableStateFlow(StorageScanner.hasAllFilesAccess())
+    val hasAllFilesAccess: StateFlow<Boolean> = _hasAllFilesAccess.asStateFlow()
+
+    private var pendingEntireStorageAdd = false
+
     private val _availableUpdate = MutableStateFlow<AppUpdateInfo?>(null)
     val availableUpdate: StateFlow<AppUpdateInfo?> = _availableUpdate.asStateFlow()
 
@@ -176,6 +183,43 @@ class VaultViewModel(
 
     fun refreshNotificationPermission() {
         _hasNotificationPermission.value = notifHelper.hasNotificationPermission()
+    }
+
+    fun refreshAllFilesAccess() {
+        val granted = StorageScanner.hasAllFilesAccess()
+        _hasAllFilesAccess.value = granted
+        if (granted && pendingEntireStorageAdd) {
+            pendingEntireStorageAdd = false
+            addEntireInternalStorageFolder()
+        }
+    }
+
+    fun selectEntireInternalStorage() {
+        if (StorageScanner.hasAllFilesAccess()) {
+            addEntireInternalStorageFolder()
+        } else {
+            pendingEntireStorageAdd = true
+            viewModelScope.launch {
+                _events.emit(VaultUiEvent.RequestAllFilesAccess)
+            }
+        }
+    }
+
+    private fun addEntireInternalStorageFolder() {
+        viewModelScope.launch {
+            val rootPath = StorageScanner.getInternalStorageRootPath()
+            val rootUri = StorageScanner.buildLocalDirUri(rootPath)
+            val folder = WatchedFolderEntity(
+                treeUri = rootUri,
+                displayName = "Internal Storage",
+                relativeHint = "Entire phone storage • All folders & files",
+                isEnabled = true,
+                addedAt = System.currentTimeMillis(),
+            )
+            folderDao.upsertFolder(folder)
+            _events.emit(VaultUiEvent.ShowMessage("Added entire Internal Storage. Scanning all folders…"))
+            scanSingleFolder(folder)
+        }
     }
 
     fun setSearchQuery(value: String) {

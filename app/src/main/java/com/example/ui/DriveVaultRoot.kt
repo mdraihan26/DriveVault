@@ -436,7 +436,6 @@ fun DriveVaultRoot(
                             onSkipLargeLimitSelect = viewModel::updateSkipLargeFilesMb,
                             onDriveFolderNameSave = viewModel::updateDriveRootFolderName,
                             onRequestNotifications = requestNotifications,
-                            onSendTestNotification = viewModel::sendTestNotification,
                             onClearLocalIndex = viewModel::clearLocalIndex,
                         )
                     }

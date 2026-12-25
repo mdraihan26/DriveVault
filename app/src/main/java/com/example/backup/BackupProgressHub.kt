@@ -46,11 +46,25 @@ object BackupProgressHub {
     private val _progress = MutableStateFlow(ActiveBackupProgress())
     val progress: StateFlow<ActiveBackupProgress> = _progress.asStateFlow()
 
+    @Volatile
+    var cancelRequested: Boolean = false
+
     fun update(state: ActiveBackupProgress) {
+        if (cancelRequested && state.isRunning) return
         _progress.value = state
     }
 
+    fun requestCancel() {
+        cancelRequested = true
+        _progress.value = ActiveBackupProgress(
+            phase = BackupPhase.CANCELLED,
+            isRunning = false,
+            statusMessage = "Cancelling backup…",
+        )
+    }
+
     fun resetToIdle() {
+        cancelRequested = false
         _progress.value = ActiveBackupProgress()
     }
 }

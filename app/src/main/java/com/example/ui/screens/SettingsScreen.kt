@@ -85,14 +85,21 @@ fun SettingsScreen(
     onSkipLargeLimitSelect: (Int) -> Unit,
     onDriveFolderNameSave: (String) -> Unit,
     onRequestNotifications: () -> Unit,
-    onSendTestNotification: () -> Unit,
     onClearLocalIndex: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var showFolderDialog by remember { mutableStateOf(false) }
     var showClearDialog by remember { mutableStateOf(false) }
 
-    val intervalOptions = listOf(15 to "15m", 60 to "1h", 360 to "6h", 720 to "12h", 1440 to "Daily")
+    val intervalOptions = listOf(
+        15 to "15m",
+        60 to "1h",
+        360 to "6h",
+        720 to "12h",
+        1440 to "24h",
+        4320 to "3d",
+        10080 to "7d",
+    )
     val sizeLimits = listOf(0 to "All files", 100 to "< 100 MB", 500 to "< 500 MB", 1024 to "< 1 GB")
 
     Box(
@@ -413,26 +420,16 @@ fun SettingsScreen(
                                 )
                                 Text(
                                     text = if (hasNotificationPermission) {
-                                        "Enabled — progress bar & cancel button shown during upload"
+                                        "Enabled — live progress, ETA & instant Cancel shown on lock screen"
                                     } else {
-                                        "Permission required to display backup notifications"
+                                        "Permission required to display backup notifications on the lock screen"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                         }
-                        if (hasNotificationPermission) {
-                            OutlinedButton(
-                                onClick = onSendTestNotification,
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("test_notification_button"),
-                            ) {
-                                Text("Send Test Notification")
-                            }
-                        } else {
+                        if (!hasNotificationPermission) {
                             Button(
                                 onClick = onRequestNotifications,
                                 shape = RoundedCornerShape(12.dp),

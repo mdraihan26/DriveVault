@@ -8,6 +8,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.example.DriveVaultApp
 import com.example.R
+import com.example.data.drive.DriveApiException
 import com.example.data.drive.DriveUnauthorizedException
 import com.example.data.local.BackupFileRecordEntity
 import com.example.data.local.BackupFileStatus
@@ -20,12 +21,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
@@ -39,8 +42,10 @@ class BackupWorker(
         const val KEY_TRIGGER = "backup_trigger"
         const val KEY_ONLY_FOLDER_URI = "only_folder_uri"
         private const val TAG = "BackupWorker"
-        private const val NOTIFICATION_THROTTLE_MS = 300L
+        private const val NOTIFICATION_THROTTLE_MS = 350L
         private const val MAX_PARALLEL_UPLOADS = 4
+        private const val MAX_AUTO_RETRY_PASSES = 2
+        private const val RETRY_PASS_DELAY_MS = 3_000L
     }
 
     override suspend fun doWork(): Result {
@@ -54,12 +59,15 @@ class BackupWorker(
         val authHelper = container.authHelper
         val scanner = container.storageScanner
 
+        // Clear any stale cancel flag from a previous cancelled run
+        driveClient.resetCancelFlag()
+        BackupProgressHub.cancelRequested = false
+
         val triggerName = inputData.getString(KEY_TRIGGER) ?: BackupTrigger.AUTO.name
         val onlyFolderUri = inputData.getString(KEY_ONLY_FOLDER_URI)
         val startedAt = System.currentTimeMillis()
-        val startElapsed = SystemClock.elapsedRealtime()
 
-        // Immediately promote to Foreground Service so Android shows ongoing progress notification
+        // Immediately promote to Foreground Service so Android shows ongoing progress notification (incl. lock screen)
         runCatching {
             setForeground(
                 notifHelper.buildForegroundInfo(
@@ -110,6 +118,7 @@ class BackupWorker(
 
             if (folders.isEmpty()) {
                 val msg = "No storage folders added yet."
+                notifHelper.cancelProgressNotification()
                 finishSession(
                     sessionDao = sessionDao,
                     sessionId = sessionId,
@@ -133,7 +142,7 @@ class BackupWorker(
                 return Result.success()
             }
 
-            // 1. Scan all enabled internal storage folders via SAF
+            // 1. Scan all enabled internal storage folders
             val maxSizeLimitBytes = if (prefs.skipLargeFilesMb > 0) {
                 prefs.skipLargeFilesMb.toLong() * 1024L * 1024L
             } else {
@@ -143,6 +152,8 @@ class BackupWorker(
             val uploadQueue = mutableListOf<BackupFileRecordEntity>()
             for (folder in folders) {
                 coroutineContext.ensureActive()
+                if (BackupProgressHub.cancelRequested) throw CancellationException("User cancelled backup")
+
                 notifHelper.updateProgressNotification(
                     workId = id,
                     title = applicationContext.getString(R.string.notif_title_scanning),
@@ -237,6 +248,7 @@ class BackupWorker(
             if (uploadQueue.isEmpty()) {
                 val msg = applicationContext.getString(R.string.notif_text_up_to_date, filesSkipped)
                 prefsRepo.saveLastBackupResult(System.currentTimeMillis(), msg)
+                notifHelper.cancelProgressNotification()
                 finishSession(
                     sessionDao = sessionDao,
                     sessionId = sessionId,
@@ -271,6 +283,7 @@ class BackupWorker(
             val initialToken = authHelper.getSilentAccessToken(prefs.connectedEmail)
             if (initialToken.isNullOrBlank()) {
                 val msg = "Google Drive authorization needed. Open DriveVault to reconnect."
+                notifHelper.cancelProgressNotification()
                 finishSession(
                     sessionDao = sessionDao,
                     sessionId = sessionId,
@@ -303,6 +316,7 @@ class BackupWorker(
                 id
             } catch (e: DriveUnauthorizedException) {
                 authHelper.clearCachedToken(accessToken)
+                notifHelper.cancelProgressNotification()
                 notifHelper.postAuthRequiredNotification()
                 val msg = "Google Drive session expired. Please reconnect."
                 finishSession(
@@ -337,202 +351,291 @@ class BackupWorker(
             val totalToUpload = sortedQueue.size
 
             val uploadedCount = AtomicInteger(0)
-            val failedCount = AtomicInteger(0)
+            val permanentFailCount = AtomicInteger(0)
             val startedCount = AtomicInteger(0)
             val uploadedBytesTotal = AtomicLong(0L)
             val inFlightBytesTotal = AtomicLong(0L)
             val lastNotifTime = AtomicLong(0L)
+            val lastSampleTime = AtomicLong(SystemClock.elapsedRealtime())
+            val lastSampleBytes = AtomicLong(0L)
+            val smoothedSpeedBps = AtomicLong(0L)
             val tokenMutex = Mutex()
             val folderStatCounters = ConcurrentHashMap<String, AtomicInteger>()
-            val semaphore = Semaphore(MAX_PARALLEL_UPLOADS)
 
-            // 4. Upload up to 4 files concurrently with live speed & progress notifications
-            coroutineScope {
-                sortedQueue.map { record ->
-                    async(Dispatchers.IO) {
-                        semaphore.withPermit {
-                            coroutineContext.ensureActive()
-                            val fileIndex = startedCount.incrementAndGet()
-                            fileDao.updateStatus(record.localKey, BackupFileStatus.UPLOADING.name, null)
+            fun computeSmoothedSpeed(totalSentNow: Long, nowMs: Long): Long {
+                val prevMs = lastSampleTime.get()
+                val elapsedMs = nowMs - prevMs
+                if (elapsedMs >= 450L && lastSampleTime.compareAndSet(prevMs, nowMs)) {
+                    val prevBytes = lastSampleBytes.getAndSet(totalSentNow)
+                    val deltaBytes = (totalSentNow - prevBytes).coerceAtLeast(0L)
+                    if (deltaBytes > 0L) {
+                        val instSpeed = ((deltaBytes * 1000L) / elapsedMs).coerceAtLeast(1L)
+                        val prevSmooth = smoothedSpeedBps.get()
+                        val nextSmooth = if (prevSmooth == 0L) {
+                            instSpeed
+                        } else {
+                            ((prevSmooth * 0.65) + (instSpeed * 0.35)).toLong()
+                        }
+                        smoothedSpeedBps.set(nextSmooth)
+                    }
+                }
+                return smoothedSpeedBps.get()
+            }
 
-                            val lastSentForFile = AtomicLong(0L)
-                            val tokenSnapshot = tokenMutex.withLock { accessToken }
+            var pendingBatch: List<BackupFileRecordEntity> = sortedQueue
+            var remainingTransientFailures: List<BackupFileRecordEntity> = emptyList()
 
-                            try {
-                                val parentDriveId = driveClient.ensureFolderHierarchy(
-                                    accessToken = tokenSnapshot,
-                                    rootFolderId = rootFolderId,
-                                    folderDisplayName = record.folderDisplayName,
-                                    relativePath = record.relativePath,
-                                )
+            // 4. Upload pass + up to 2 automatic retry passes for failed files
+            for (attempt in 0..MAX_AUTO_RETRY_PASSES) {
+                coroutineContext.ensureActive()
+                if (BackupProgressHub.cancelRequested) throw CancellationException("User cancelled backup")
 
-                                // Single batched lookup per Drive folder (avoids hundreds of serial search requests)
-                                val existingRemote = driveClient.findExistingFile(
-                                    accessToken = tokenSnapshot,
-                                    fileName = record.fileName,
-                                    parentFolderId = parentDriveId,
-                                )
+                val isRetryPass = attempt > 0
+                if (isRetryPass) {
+                    val retryCountLabel = pendingBatch.size
+                    BackupProgressHub.update(
+                        ActiveBackupProgress(
+                            phase = BackupPhase.UPLOADING,
+                            isRunning = true,
+                            completedFiles = uploadedCount.get(),
+                            totalFiles = totalToUpload,
+                            skippedFiles = filesSkipped,
+                            failedFiles = permanentFailCount.get(),
+                            totalBytesUploaded = uploadedBytesTotal.get(),
+                            totalBytesPlanned = totalPlannedBytes,
+                            bytesPerSecond = smoothedSpeedBps.get(),
+                            statusMessage = "Auto-retrying $retryCountLabel failed file(s)… (pass $attempt/$MAX_AUTO_RETRY_PASSES)",
+                        ),
+                    )
+                    notifHelper.updateProgressNotification(
+                        workId = id,
+                        title = "Retrying $retryCountLabel failed file(s)…",
+                        contentText = "Automatic retry pass $attempt of $MAX_AUTO_RETRY_PASSES",
+                        progressPercent = ((uploadedBytesTotal.get().toFloat() / totalPlannedBytes.coerceAtLeast(1L).toFloat()) * 100f)
+                            .toInt().coerceIn(0, 99),
+                        indeterminate = false,
+                    )
+                    delay(RETRY_PASS_DELAY_MS)
+                }
 
-                                val uploadedInfo = if (
-                                    existingRemote != null &&
-                                    existingRemote.sizeBytes == record.sizeBytes &&
-                                    record.sizeBytes > 0L
-                                ) {
-                                    existingRemote
-                                } else {
-                                    driveClient.uploadFileWithRetry(
+                val retryQueue = ConcurrentLinkedQueue<BackupFileRecordEntity>()
+                val semaphore = Semaphore(if (isRetryPass) 2 else MAX_PARALLEL_UPLOADS)
+
+                coroutineScope {
+                    pendingBatch.map { record ->
+                        async(Dispatchers.IO) {
+                            semaphore.withPermit {
+                                coroutineContext.ensureActive()
+                                if (BackupProgressHub.cancelRequested) throw CancellationException("User cancelled backup")
+
+                                val fileIndex = startedCount.incrementAndGet()
+                                fileDao.updateStatus(record.localKey, BackupFileStatus.UPLOADING.name, null)
+
+                                val lastSentForFile = AtomicLong(0L)
+                                val tokenSnapshot = tokenMutex.withLock { accessToken }
+
+                                try {
+                                    val parentDriveId = driveClient.ensureFolderHierarchy(
                                         accessToken = tokenSnapshot,
-                                        parentFolderId = parentDriveId,
-                                        record = record,
-                                        contentResolver = applicationContext.contentResolver,
-                                        onBytesTransferred = { sentBytes ->
-                                            val prev = lastSentForFile.getAndSet(sentBytes)
-                                            val delta = (sentBytes - prev).coerceAtLeast(0L)
-                                            val currentInFlight = inFlightBytesTotal.addAndGet(delta)
-                                            val completedSoFar = uploadedBytesTotal.get()
-                                            val totalSentNow = completedSoFar + currentInFlight
-
-                                            val now = SystemClock.elapsedRealtime()
-                                            val prevNotif = lastNotifTime.get()
-                                            if (now - prevNotif >= NOTIFICATION_THROTTLE_MS &&
-                                                lastNotifTime.compareAndSet(prevNotif, now)
-                                            ) {
-                                                val elapsedSec = ((now - startElapsed) / 1000.0).coerceAtLeast(0.4)
-                                                val speed = (totalSentNow / elapsedSec).toLong()
-                                                val done = uploadedCount.get()
-                                                val failed = failedCount.get()
-                                                val overallPct = if (totalPlannedBytes > 0L) {
-                                                    ((totalSentNow.toFloat() / totalPlannedBytes.toFloat()) * 100f)
-                                                        .toInt()
-                                                        .coerceIn(0, 99)
-                                                } else {
-                                                    ((done.toFloat() / totalToUpload.toFloat()) * 100f)
-                                                        .toInt()
-                                                        .coerceIn(0, 99)
-                                                }
-
-                                                BackupProgressHub.update(
-                                                    ActiveBackupProgress(
-                                                        phase = BackupPhase.UPLOADING,
-                                                        isRunning = true,
-                                                        currentFileName = record.fileName,
-                                                        currentFolderName = record.folderDisplayName,
-                                                        completedFiles = done,
-                                                        totalFiles = totalToUpload,
-                                                        skippedFiles = filesSkipped,
-                                                        failedFiles = failed,
-                                                        currentFileBytesSent = currentInFlight,
-                                                        currentFileBytesTotal = totalPlannedBytes,
-                                                        totalBytesUploaded = completedSoFar,
-                                                        totalBytesPlanned = totalPlannedBytes,
-                                                        bytesPerSecond = speed,
-                                                        statusMessage = "Fast sync (${MAX_PARALLEL_UPLOADS}x) • ${record.fileName}",
-                                                    ),
-                                                )
-
-                                                val speedLabel = if (speed > 0L) {
-                                                    " • ${FormatUtils.formatBytes(speed)}/s"
-                                                } else {
-                                                    ""
-                                                }
-                                                notifHelper.updateProgressNotification(
-                                                    workId = id,
-                                                    title = applicationContext.getString(
-                                                        R.string.notif_title_backing_up,
-                                                        done + 1,
-                                                        totalToUpload,
-                                                    ),
-                                                    contentText = "${record.fileName} ($overallPct%)$speedLabel",
-                                                    progressPercent = overallPct,
-                                                    indeterminate = false,
-                                                )
-                                            }
-                                        },
+                                        rootFolderId = rootFolderId,
+                                        folderDisplayName = record.folderDisplayName,
+                                        relativePath = record.relativePath,
                                     )
-                                }
 
-                                // Release this file's in-flight contribution and move to completed total
-                                val accountedInFlight = lastSentForFile.getAndSet(0L)
-                                inFlightBytesTotal.addAndGet(-accountedInFlight)
-                                val totalDoneBytes = uploadedBytesTotal.addAndGet(record.sizeBytes.coerceAtLeast(0L))
-                                val doneNow = uploadedCount.incrementAndGet()
+                                    val existingRemote = driveClient.findExistingFile(
+                                        accessToken = tokenSnapshot,
+                                        fileName = record.fileName,
+                                        parentFolderId = parentDriveId,
+                                    )
 
-                                fileDao.upsertFile(
-                                    record.copy(
-                                        status = BackupFileStatus.BACKED_UP.name,
-                                        driveFileId = uploadedInfo.id,
-                                        driveWebViewLink = uploadedInfo.webViewLink,
-                                        uploadedAt = System.currentTimeMillis(),
-                                        errorMessage = null,
-                                    ),
-                                )
+                                    val uploadedInfo = if (
+                                        existingRemote != null &&
+                                        existingRemote.sizeBytes == record.sizeBytes &&
+                                        record.sizeBytes > 0L
+                                    ) {
+                                        existingRemote
+                                    } else {
+                                        driveClient.uploadFileWithRetry(
+                                            accessToken = tokenSnapshot,
+                                            parentFolderId = parentDriveId,
+                                            record = record,
+                                            contentResolver = applicationContext.contentResolver,
+                                            onBytesTransferred = { sentBytes ->
+                                                if (BackupProgressHub.cancelRequested) return@uploadFileWithRetry
+                                                val prev = lastSentForFile.getAndSet(sentBytes)
+                                                val delta = (sentBytes - prev).coerceAtLeast(0L)
+                                                val currentInFlight = inFlightBytesTotal.addAndGet(delta)
+                                                val completedSoFar = uploadedBytesTotal.get()
+                                                val totalSentNow = completedSoFar + currentInFlight
 
-                                // Update folder counter every 5 files (and on completion) to keep DB fast
-                                val folderCounter = folderStatCounters.computeIfAbsent(record.folderUri) { AtomicInteger(0) }
-                                if (folderCounter.incrementAndGet() % 5 == 0 || fileIndex == totalToUpload) {
-                                    val updatedBackedUp = fileDao.countBackedUpForFolder(record.folderUri)
-                                    folderDao.getFolderByUri(record.folderUri)?.let { folder ->
-                                        folderDao.updateFolder(folder.copy(backedUpFiles = updatedBackedUp))
+                                                val now = SystemClock.elapsedRealtime()
+                                                val speed = computeSmoothedSpeed(totalSentNow, now)
+
+                                                val prevNotif = lastNotifTime.get()
+                                                if (now - prevNotif >= NOTIFICATION_THROTTLE_MS &&
+                                                    lastNotifTime.compareAndSet(prevNotif, now)
+                                                ) {
+                                                    val done = uploadedCount.get()
+                                                    val failed = permanentFailCount.get()
+                                                    val overallPct = if (totalPlannedBytes > 0L) {
+                                                        ((totalSentNow.toFloat() / totalPlannedBytes.toFloat()) * 100f)
+                                                            .toInt()
+                                                            .coerceIn(0, 99)
+                                                    } else {
+                                                        ((done.toFloat() / totalToUpload.toFloat()) * 100f)
+                                                            .toInt()
+                                                            .coerceIn(0, 99)
+                                                    }
+                                                    val remaining = (totalPlannedBytes - totalSentNow).coerceAtLeast(0L)
+                                                    val etaLabel = FormatUtils.formatEta(remaining, speed)
+                                                    val speedLabel = FormatUtils.formatSpeed(speed)
+                                                    val subText = listOf(speedLabel, etaLabel)
+                                                        .filter { it.isNotBlank() }
+                                                        .joinToString(" • ")
+
+                                                    val statusLabel = if (isRetryPass) {
+                                                        "Auto-retry • ${record.fileName}"
+                                                    } else {
+                                                        "Fast sync (${MAX_PARALLEL_UPLOADS}x) • ${record.fileName}"
+                                                    }
+
+                                                    BackupProgressHub.update(
+                                                        ActiveBackupProgress(
+                                                            phase = BackupPhase.UPLOADING,
+                                                            isRunning = true,
+                                                            currentFileName = record.fileName,
+                                                            currentFolderName = record.folderDisplayName,
+                                                            completedFiles = done,
+                                                            totalFiles = totalToUpload,
+                                                            skippedFiles = filesSkipped,
+                                                            failedFiles = failed,
+                                                            currentFileBytesSent = currentInFlight,
+                                                            currentFileBytesTotal = totalPlannedBytes,
+                                                            totalBytesUploaded = completedSoFar,
+                                                            totalBytesPlanned = totalPlannedBytes,
+                                                            bytesPerSecond = speed,
+                                                            statusMessage = statusLabel,
+                                                        ),
+                                                    )
+
+                                                    notifHelper.updateProgressNotification(
+                                                        workId = id,
+                                                        title = applicationContext.getString(
+                                                            R.string.notif_title_backing_up,
+                                                            (done + 1).coerceAtMost(totalToUpload),
+                                                            totalToUpload,
+                                                        ),
+                                                        contentText = "${record.fileName} • $overallPct%",
+                                                        progressPercent = overallPct,
+                                                        indeterminate = false,
+                                                        subText = subText.ifBlank { null },
+                                                    )
+                                                }
+                                            },
+                                        )
                                     }
-                                }
 
-                                val elapsedSec = ((SystemClock.elapsedRealtime() - startElapsed) / 1000.0).coerceAtLeast(0.4)
-                                val speedNow = ((totalDoneBytes + inFlightBytesTotal.get().coerceAtLeast(0L)) / elapsedSec).toLong()
-                                BackupProgressHub.update(
-                                    ActiveBackupProgress(
-                                        phase = BackupPhase.UPLOADING,
-                                        isRunning = true,
-                                        currentFileName = record.fileName,
-                                        currentFolderName = record.folderDisplayName,
-                                        completedFiles = doneNow,
-                                        totalFiles = totalToUpload,
-                                        skippedFiles = filesSkipped,
-                                        failedFiles = failedCount.get(),
-                                        currentFileBytesSent = inFlightBytesTotal.get().coerceAtLeast(0L),
-                                        currentFileBytesTotal = totalPlannedBytes,
-                                        totalBytesUploaded = totalDoneBytes,
-                                        totalBytesPlanned = totalPlannedBytes,
-                                        bytesPerSecond = speedNow,
-                                        statusMessage = "Fast sync (${MAX_PARALLEL_UPLOADS}x) • $doneNow/$totalToUpload done",
-                                    ),
-                                )
-                            } catch (e: DriveUnauthorizedException) {
-                                val accounted = lastSentForFile.getAndSet(0L)
-                                inFlightBytesTotal.addAndGet(-accounted)
-                                val refreshedToken = tokenMutex.withLock {
-                                    authHelper.clearCachedToken(accessToken)
-                                    val next = authHelper.getSilentAccessToken(prefs.connectedEmail)
-                                    if (!next.isNullOrBlank()) accessToken = next
-                                    next
-                                }
-                                if (refreshedToken.isNullOrBlank()) {
-                                    fileDao.updateStatus(record.localKey, BackupFileStatus.FAILED.name, e.message)
-                                    notifHelper.postAuthRequiredNotification()
+                                    // Move this file's in-flight bytes into completed total
+                                    val accountedInFlight = lastSentForFile.getAndSet(0L)
+                                    inFlightBytesTotal.addAndGet(-accountedInFlight)
+                                    val totalDoneBytes = uploadedBytesTotal.addAndGet(record.sizeBytes.coerceAtLeast(0L))
+                                    val doneNow = uploadedCount.incrementAndGet()
+
+                                    fileDao.upsertFile(
+                                        record.copy(
+                                            status = BackupFileStatus.BACKED_UP.name,
+                                            driveFileId = uploadedInfo.id,
+                                            driveWebViewLink = uploadedInfo.webViewLink,
+                                            uploadedAt = System.currentTimeMillis(),
+                                            errorMessage = null,
+                                        ),
+                                    )
+
+                                    val folderCounter = folderStatCounters.computeIfAbsent(record.folderUri) { AtomicInteger(0) }
+                                    if (folderCounter.incrementAndGet() % 5 == 0 || fileIndex == totalToUpload) {
+                                        val updatedBackedUp = fileDao.countBackedUpForFolder(record.folderUri)
+                                        folderDao.getFolderByUri(record.folderUri)?.let { folder ->
+                                            folderDao.updateFolder(folder.copy(backedUpFiles = updatedBackedUp))
+                                        }
+                                    }
+
+                                    val speedNow = computeSmoothedSpeed(
+                                        totalDoneBytes + inFlightBytesTotal.get().coerceAtLeast(0L),
+                                        SystemClock.elapsedRealtime(),
+                                    )
+                                    BackupProgressHub.update(
+                                        ActiveBackupProgress(
+                                            phase = BackupPhase.UPLOADING,
+                                            isRunning = true,
+                                            currentFileName = record.fileName,
+                                            currentFolderName = record.folderDisplayName,
+                                            completedFiles = doneNow,
+                                            totalFiles = totalToUpload,
+                                            skippedFiles = filesSkipped,
+                                            failedFiles = permanentFailCount.get(),
+                                            currentFileBytesSent = inFlightBytesTotal.get().coerceAtLeast(0L),
+                                            currentFileBytesTotal = totalPlannedBytes,
+                                            totalBytesUploaded = totalDoneBytes,
+                                            totalBytesPlanned = totalPlannedBytes,
+                                            bytesPerSecond = speedNow,
+                                            statusMessage = "Fast sync • $doneNow/$totalToUpload done",
+                                        ),
+                                    )
+                                } catch (e: DriveUnauthorizedException) {
+                                    val accounted = lastSentForFile.getAndSet(0L)
+                                    inFlightBytesTotal.addAndGet(-accounted)
+                                    val refreshedToken = tokenMutex.withLock {
+                                        authHelper.clearCachedToken(accessToken)
+                                        val next = authHelper.getSilentAccessToken(prefs.connectedEmail)
+                                        if (!next.isNullOrBlank()) accessToken = next
+                                        next
+                                    }
+                                    if (refreshedToken.isNullOrBlank()) {
+                                        fileDao.updateStatus(record.localKey, BackupFileStatus.FAILED.name, e.message)
+                                        notifHelper.postAuthRequiredNotification()
+                                        throw e
+                                    }
+                                    fileDao.updateStatus(record.localKey, BackupFileStatus.PENDING.name, "Session refreshed; retrying…")
+                                    retryQueue.add(record)
+                                } catch (e: CancellationException) {
+                                    val accounted = lastSentForFile.getAndSet(0L)
+                                    inFlightBytesTotal.addAndGet(-accounted)
+                                    fileDao.updateStatus(record.localKey, BackupFileStatus.PENDING.name, null)
                                     throw e
-                                }
-                                fileDao.updateStatus(record.localKey, BackupFileStatus.PENDING.name, "Session refreshed; will retry.")
-                                failedCount.incrementAndGet()
-                            } catch (e: CancellationException) {
-                                val accounted = lastSentForFile.getAndSet(0L)
-                                inFlightBytesTotal.addAndGet(-accounted)
-                                fileDao.updateStatus(record.localKey, BackupFileStatus.PENDING.name, null)
-                                throw e
-                            } catch (e: Exception) {
-                                val accounted = lastSentForFile.getAndSet(0L)
-                                inFlightBytesTotal.addAndGet(-accounted)
-                                Log.w(TAG, "Failed uploading ${record.fileName}: ${e.javaClass.simpleName}: ${e.message}")
-                                fileDao.upsertFile(
-                                    record.copy(
+                                } catch (e: Exception) {
+                                    val accounted = lastSentForFile.getAndSet(0L)
+                                    inFlightBytesTotal.addAndGet(-accounted)
+                                    if (BackupProgressHub.cancelRequested) {
+                                        fileDao.updateStatus(record.localKey, BackupFileStatus.PENDING.name, null)
+                                        throw CancellationException("User cancelled backup")
+                                    }
+                                    val isQuotaFull = e is DriveApiException &&
+                                        e.httpCode == 403 &&
+                                        (e.message?.contains("storageQuotaExceeded", ignoreCase = true) == true)
+                                    Log.w(TAG, "Failed uploading ${record.fileName} (attempt $attempt): ${e.javaClass.simpleName}: ${e.message}")
+                                    val updatedRecord = record.copy(
                                         status = BackupFileStatus.FAILED.name,
                                         errorMessage = e.message?.take(140) ?: "Upload error",
                                         retryCount = record.retryCount + 1,
-                                    ),
-                                )
-                                failedCount.incrementAndGet()
+                                    )
+                                    fileDao.upsertFile(updatedRecord)
+                                    if (isQuotaFull) {
+                                        permanentFailCount.incrementAndGet()
+                                    } else {
+                                        retryQueue.add(updatedRecord)
+                                    }
+                                }
                             }
                         }
-                    }
-                }.awaitAll()
+                    }.awaitAll()
+                }
+
+                if (retryQueue.isEmpty()) {
+                    remainingTransientFailures = emptyList()
+                    break
+                }
+                remainingTransientFailures = retryQueue.toList()
+                pendingBatch = remainingTransientFailures
             }
 
             // Final exact backed-up counts for every touched folder
@@ -544,13 +647,18 @@ class BackupWorker(
             }
 
             filesUploaded = uploadedCount.get()
-            filesFailed = failedCount.get()
+            filesFailed = permanentFailCount.get() + remainingTransientFailures.size
             bytesUploaded = uploadedBytesTotal.get()
 
             // Refresh Drive storage quota after backup
             runCatching {
                 val quota = driveClient.fetchStorageQuota(accessToken)
                 prefsRepo.saveQuota(quota.usedBytes, quota.limitBytes)
+            }
+
+            // Schedule background auto-retry if any transient failures remain
+            if (remainingTransientFailures.isNotEmpty() && !BackupProgressHub.cancelRequested) {
+                container.backupScheduler.scheduleFailedRetry(delayMinutes = 2L)
             }
 
             val status = when {
@@ -560,17 +668,33 @@ class BackupWorker(
             }
 
             val summary = buildString {
-                append(
-                    applicationContext.getString(
-                        R.string.notif_text_complete_summary,
-                        filesUploaded,
-                        filesSkipped,
-                        FormatUtils.formatBytes(bytesUploaded),
-                    ),
-                )
-                if (filesFailed > 0) append(" • $filesFailed failed")
+                if (filesFailed == 0) {
+                    append(
+                        applicationContext.getString(
+                            R.string.notif_text_complete_summary,
+                            filesUploaded,
+                            filesSkipped,
+                            FormatUtils.formatBytes(bytesUploaded),
+                        ),
+                    )
+                } else {
+                    append(
+                        applicationContext.getString(
+                            R.string.notif_text_complete_summary,
+                            filesUploaded,
+                            filesSkipped,
+                            FormatUtils.formatBytes(bytesUploaded),
+                        ),
+                    )
+                    if (remainingTransientFailures.isNotEmpty()) {
+                        append(" • ${remainingTransientFailures.size} queued for auto-retry")
+                    } else {
+                        append(" • $filesFailed failed")
+                    }
+                }
             }
 
+            notifHelper.cancelProgressNotification()
             prefsRepo.saveLastBackupResult(System.currentTimeMillis(), summary)
             finishSession(
                 sessionDao = sessionDao,
@@ -594,7 +718,7 @@ class BackupWorker(
                     totalFiles = totalToUpload,
                     skippedFiles = filesSkipped,
                     failedFiles = filesFailed,
-                    totalBytesUploaded = bytesUploaded,
+                    totalBytesUploaded = if (status == BackupSessionStatus.COMPLETED) totalPlannedBytes else bytesUploaded,
                     totalBytesPlanned = totalPlannedBytes,
                     statusMessage = summary,
                 ),
@@ -609,6 +733,8 @@ class BackupWorker(
 
             return if (status == BackupSessionStatus.FAILED) Result.retry() else Result.success()
         } catch (e: CancellationException) {
+            driveClient.cancelAllActiveUploads()
+            notifHelper.cancelProgressNotification()
             val summary = "Cancelled after uploading $filesUploaded file(s)."
             finishSession(
                 sessionDao = sessionDao,
@@ -623,20 +749,14 @@ class BackupWorker(
                 bytes = bytesUploaded,
                 summary = summary,
             )
-            BackupProgressHub.update(
-                ActiveBackupProgress(
-                    phase = BackupPhase.CANCELLED,
-                    isRunning = false,
-                    completedFiles = filesUploaded,
-                    statusMessage = summary,
-                ),
-            )
+            BackupProgressHub.resetToIdle()
             notifHelper.postCompletionNotification(
                 title = applicationContext.getString(R.string.notif_title_cancelled),
                 message = summary,
             )
             throw e
         } catch (e: Exception) {
+            notifHelper.cancelProgressNotification()
             val summary = e.message?.take(140) ?: "Backup interrupted."
             finishSession(
                 sessionDao = sessionDao,

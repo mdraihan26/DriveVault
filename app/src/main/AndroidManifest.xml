@@ -50,6 +50,11 @@
             android:foregroundServiceType="dataSync"
             tools:node="merge" />
 
+        <!-- Handles instant Cancel taps from lock-screen / shade progress notification -->
+        <receiver
+            android:name=".backup.CancelBackupReceiver"
+            android:exported="false" />
+
     </application>
 
 </manifest>

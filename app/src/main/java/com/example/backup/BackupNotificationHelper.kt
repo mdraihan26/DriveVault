@@ -21,13 +21,12 @@ import java.util.UUID
 class BackupNotificationHelper(private val context: Context) {
 
     companion object {
-        const val CHANNEL_PROGRESS_ID = "backup_progress_channel"
+        const val CHANNEL_PROGRESS_ID = "backup_progress_lockscreen_v2"
         const val CHANNEL_STATUS_ID = "backup_status_channel"
 
         const val NOTIFICATION_ID_PROGRESS = 1001
         const val NOTIFICATION_ID_STATUS = 1002
         const val NOTIFICATION_ID_AUTH = 1003
-        const val NOTIFICATION_ID_TEST = 1004
         const val NOTIFICATION_ID_UPDATE = 1005
     }
 
@@ -44,6 +43,7 @@ class BackupNotificationHelper(private val context: Context) {
                 setShowBadge(false)
                 enableVibration(false)
                 setSound(null, null)
+                lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
             }
 
             val statusChannel = NotificationChannel(
@@ -53,6 +53,7 @@ class BackupNotificationHelper(private val context: Context) {
             ).apply {
                 description = context.getString(R.string.notif_channel_status_desc)
                 setShowBadge(true)
+                lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
             }
 
             manager.createNotificationChannel(progressChannel)
@@ -77,19 +78,25 @@ class BackupNotificationHelper(private val context: Context) {
         contentText: String,
         progressPercent: Int,
         indeterminate: Boolean,
+        subText: String? = null,
     ): ForegroundInfo {
-        val cancelIntent = WorkManager.getInstance(context).createCancelPendingIntent(workId)
+        val cancelIntent = createInstantCancelPendingIntent()
 
         val notification = NotificationCompat.Builder(context, CHANNEL_PROGRESS_ID)
             .setSmallIcon(R.drawable.ic_stat_backup)
             .setContentTitle(title)
             .setContentText(contentText)
+            .apply {
+                if (!subText.isNullOrBlank()) setSubText(subText)
+            }
             .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
+            .setShowWhen(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setProgress(100, progressPercent.coerceIn(0, 100), indeterminate)
             .setContentIntent(createOpenAppPendingIntent())
             .addAction(
@@ -117,12 +124,29 @@ class BackupNotificationHelper(private val context: Context) {
         contentText: String,
         progressPercent: Int,
         indeterminate: Boolean,
+        subText: String? = null,
     ) {
         if (!hasNotificationPermission()) return
-        val info = buildForegroundInfo(workId, title, contentText, progressPercent, indeterminate)
+        val info = buildForegroundInfo(workId, title, contentText, progressPercent, indeterminate, subText)
         runCatching {
             NotificationManagerCompat.from(context).notify(NOTIFICATION_ID_PROGRESS, info.notification)
         }
+    }
+
+    fun cancelProgressNotification() {
+        runCatching {
+            NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID_PROGRESS)
+        }
+    }
+
+    private fun createInstantCancelPendingIntent(): PendingIntent {
+        val intent = Intent(context, CancelBackupReceiver::class.java)
+        return PendingIntent.getBroadcast(
+            context,
+            NOTIFICATION_ID_PROGRESS,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
     }
 
     fun postCompletionNotification(
@@ -137,6 +161,7 @@ class BackupNotificationHelper(private val context: Context) {
             .setStyle(NotificationCompat.BigTextStyle().bigText(message))
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(createOpenAppPendingIntent())
             .build()
 
@@ -153,27 +178,12 @@ class BackupNotificationHelper(private val context: Context) {
             .setContentText(context.getString(R.string.notif_text_auth_needed))
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(createOpenAppPendingIntent())
             .build()
 
         runCatching {
             NotificationManagerCompat.from(context).notify(NOTIFICATION_ID_AUTH, notification)
-        }
-    }
-
-    fun postTestNotification() {
-        if (!hasNotificationPermission()) return
-        val notification = NotificationCompat.Builder(context, CHANNEL_STATUS_ID)
-            .setSmallIcon(R.drawable.ic_stat_backup)
-            .setContentTitle(context.getString(R.string.notif_test_title))
-            .setContentText(context.getString(R.string.notif_test_text))
-            .setAutoCancel(true)
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-            .setContentIntent(createOpenAppPendingIntent())
-            .build()
-
-        runCatching {
-            NotificationManagerCompat.from(context).notify(NOTIFICATION_ID_TEST, notification)
         }
     }
 
@@ -197,6 +207,7 @@ class BackupNotificationHelper(private val context: Context) {
             .setContentText("Tap to download the latest APK update from GitHub Releases.")
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(pendingIntent)
             .build()
 

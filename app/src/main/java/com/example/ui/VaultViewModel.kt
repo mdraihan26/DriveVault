@@ -592,10 +592,13 @@ class VaultViewModel(
     }
 
     fun cancelBackup() {
+        BackupProgressHub.requestCancel()
+        driveClient.cancelAllActiveUploads()
+        notifHelper.cancelProgressNotification()
         viewModelScope.launch {
             scheduler.cancelActiveBackup(prefsRepo.getSnapshot())
             BackupProgressHub.resetToIdle()
-            _events.emit(VaultUiEvent.ShowMessage("Cancelling backup…"))
+            _events.emit(VaultUiEvent.ShowMessage("Backup cancelled."))
         }
     }
 
@@ -654,17 +657,6 @@ class VaultViewModel(
             driveClient.clearFolderCache()
             prefsRepo.setDriveRootFolderName(name)
             _events.emit(VaultUiEvent.ShowMessage("Backup folder set to \"${name.trim().ifBlank { "DriveVault Backup" }}\"."))
-        }
-    }
-
-    fun sendTestNotification() {
-        viewModelScope.launch {
-            if (!notifHelper.hasNotificationPermission()) {
-                _events.emit(VaultUiEvent.ShowMessage("Enable notifications first to receive backup alerts."))
-                return@launch
-            }
-            notifHelper.postTestNotification()
-            _events.emit(VaultUiEvent.ShowMessage("Test notification sent."))
         }
     }
 

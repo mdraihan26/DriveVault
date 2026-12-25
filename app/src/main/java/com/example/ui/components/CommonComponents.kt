@@ -350,13 +350,29 @@ fun LiveBackupProgressCard(
                         style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMono),
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
                     )
-                    Text(
-                        text = listOf(FormatUtils.formatSpeed(progress.bytesPerSecond), eta)
-                            .filter { it.isNotBlank() }
-                            .joinToString(" • "),
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val speedStr = FormatUtils.formatSpeed(progress.bytesPerSecond)
+                        if (speedStr.isNotBlank()) {
+                            Text(
+                                text = speedStr,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (eta.isNotBlank()) {
+                            Text(
+                                text = if (speedStr.isNotBlank()) "• $eta" else eta,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = JetBrainsMono,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                color = MaterialTheme.colorScheme.secondary,
+                            )
+                        }
+                    }
                 }
             }
         }

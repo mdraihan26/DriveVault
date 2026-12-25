@@ -22,6 +22,7 @@ class BackupScheduler(private val context: Context) {
     companion object {
         const val UNIQUE_PERIODIC_WORK = "drive_vault_periodic_backup"
         const val UNIQUE_MANUAL_WORK = "drive_vault_manual_backup"
+        const val UNIQUE_RETRY_WORK = "drive_vault_failed_retry"
         const val TAG_BACKUP = "drive_vault_backup"
     }
 
@@ -86,8 +87,31 @@ class BackupScheduler(private val context: Context) {
         )
     }
 
+    /**
+     * Automatically re-checks and retries failed uploads after a short delay once network is available.
+     */
+    fun scheduleFailedRetry(delayMinutes: Long = 2L) {
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+
+        val request = OneTimeWorkRequestBuilder<BackupWorker>()
+            .setConstraints(constraints)
+            .setInitialDelay(delayMinutes.coerceAtLeast(1L), TimeUnit.MINUTES)
+            .addTag(TAG_BACKUP)
+            .setInputData(workDataOf(BackupWorker.KEY_TRIGGER to BackupTrigger.AUTO.name))
+            .build()
+
+        workManager.enqueueUniqueWork(
+            UNIQUE_RETRY_WORK,
+            ExistingWorkPolicy.REPLACE,
+            request,
+        )
+    }
+
     fun cancelActiveBackup(currentPrefs: BackupPreferences? = null) {
         workManager.cancelUniqueWork(UNIQUE_MANUAL_WORK)
+        workManager.cancelUniqueWork(UNIQUE_RETRY_WORK)
         workManager.cancelAllWorkByTag(TAG_BACKUP)
         if (currentPrefs != null && currentPrefs.autoBackupEnabled && currentPrefs.isAccountConnected) {
             applySchedule(currentPrefs)

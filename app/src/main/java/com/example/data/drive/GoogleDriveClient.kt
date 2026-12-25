@@ -8,6 +8,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.MediaType
@@ -69,6 +70,10 @@ class GoogleDriveClient {
     private val folderLocks = ConcurrentHashMap<String, Mutex>()
     private val remoteFilesCache = ConcurrentHashMap<String, Map<String, DriveFileInfo>>()
     private val remoteListLocks = ConcurrentHashMap<String, Mutex>()
+    private val activeCalls: MutableSet<Call> = ConcurrentHashMap.newKeySet()
+
+    @Volatile
+    private var isCancelRequested: Boolean = false
 
     companion object {
         private const val MULTIPART_THRESHOLD_BYTES = 5L * 1024L * 1024L // 5 MB
@@ -76,6 +81,21 @@ class GoogleDriveClient {
         private const val DRIVE_UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3"
         private const val USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo"
         private const val STREAM_BUFFER_SIZE = 256 * 1024 // 256 KB for fast Wi-Fi/5G uploads
+    }
+
+    fun resetCancelFlag() {
+        isCancelRequested = false
+    }
+
+    /**
+     * Immediately aborts every in-flight OkHttp upload socket so Cancel feels instantaneous.
+     */
+    fun cancelAllActiveUploads() {
+        isCancelRequested = true
+        activeCalls.forEach { call ->
+            runCatching { call.cancel() }
+        }
+        activeCalls.clear()
     }
 
     fun clearFolderCache() {
@@ -316,6 +336,7 @@ class GoogleDriveClient {
         var attempt = 0
         var lastError: Exception? = null
         while (attempt < 3) {
+            if (isCancelRequested) throw IOException("Upload cancelled.")
             try {
                 return if (record.sizeBytes <= MULTIPART_THRESHOLD_BYTES) {
                     uploadMultipart(accessToken, parentFolderId, record, contentResolver, onBytesTransferred)
@@ -325,6 +346,7 @@ class GoogleDriveClient {
             } catch (e: DriveUnauthorizedException) {
                 throw e
             } catch (e: DriveApiException) {
+                if (isCancelRequested) throw e
                 lastError = e
                 if (e.httpCode == 429 || e.httpCode >= 500) {
                     attempt++
@@ -333,6 +355,7 @@ class GoogleDriveClient {
                     throw e
                 }
             } catch (e: IOException) {
+                if (isCancelRequested) throw e
                 lastError = e
                 attempt++
                 if (attempt < 3) delay(1_200L * attempt)
@@ -386,6 +409,7 @@ class GoogleDriveClient {
                 val inputStream = openRecordInputStream(contentResolver, fileUri, record.fileName)
                 inputStream.use { input ->
                     while (true) {
+                        if (isCancelRequested) throw IOException("Upload cancelled.")
                         val read = input.read(buffer)
                         if (read == -1) break
                         sink.write(buffer, 0, read)
@@ -404,10 +428,16 @@ class GoogleDriveClient {
             .post(body)
             .build()
 
-        httpClient.newCall(request).execute().use { response ->
-            val respBody = response.body?.string().orEmpty()
-            handleHttpError(response.code, respBody)
-            parseDriveFileInfo(respBody, record.fileName, record.sizeBytes)
+        val call = httpClient.newCall(request)
+        activeCalls.add(call)
+        try {
+            call.execute().use { response ->
+                val respBody = response.body?.string().orEmpty()
+                handleHttpError(response.code, respBody)
+                parseDriveFileInfo(respBody, record.fileName, record.sizeBytes)
+            }
+        } finally {
+            activeCalls.remove(call)
         }
     }
 
@@ -464,6 +494,7 @@ class GoogleDriveClient {
                 val inputStream = openRecordInputStream(contentResolver, fileUri, record.fileName)
                 inputStream.use { input ->
                     while (true) {
+                        if (isCancelRequested) throw IOException("Upload cancelled.")
                         val read = input.read(buffer)
                         if (read == -1) break
                         sink.write(buffer, 0, read)
@@ -481,10 +512,16 @@ class GoogleDriveClient {
             .put(streamingBody)
             .build()
 
-        httpClient.newCall(putReq).execute().use { response ->
-            val respBody = response.body?.string().orEmpty()
-            handleHttpError(response.code, respBody)
-            parseDriveFileInfo(respBody, record.fileName, record.sizeBytes)
+        val call = httpClient.newCall(putReq)
+        activeCalls.add(call)
+        try {
+            call.execute().use { response ->
+                val respBody = response.body?.string().orEmpty()
+                handleHttpError(response.code, respBody)
+                parseDriveFileInfo(respBody, record.fileName, record.sizeBytes)
+            }
+        } finally {
+            activeCalls.remove(call)
         }
     }
 

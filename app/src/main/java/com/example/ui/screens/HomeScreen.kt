@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -59,14 +60,20 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -81,6 +88,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.backup.ActiveBackupProgress
+import com.example.backup.BackupPhase
 import com.example.data.local.BackupPreferences
 import com.example.data.local.BackupSessionLogEntity
 import com.example.data.local.BackupSessionStatus
@@ -97,6 +105,7 @@ import com.example.ui.theme.GlacierTealBright
 import com.example.ui.theme.JetBrainsMono
 import com.example.update.AppUpdateInfo
 import androidx.compose.material.icons.rounded.SystemUpdate
+import kotlinx.coroutines.delay
 
 @Composable
 fun HomeScreen(
@@ -198,23 +207,23 @@ fun HomeScreen(
                 }
             }
 
-            // Animated Hero Banner Card with floating 3D artwork, flowing sync particles & pulsing live gauge
+            // Animated Hero Banner Card with twin upload streams, rotating orbital arc & 100%→0% completion animation
             item {
                 val heroTransition = rememberInfiniteTransition(label = "hero_vault_motion")
                 val bgScale by heroTransition.animateFloat(
                     initialValue = 1.04f,
-                    targetValue = 1.11f,
+                    targetValue = 1.12f,
                     animationSpec = infiniteRepeatable(
-                        animation = tween(durationMillis = 7000, easing = FastOutSlowInEasing),
+                        animation = tween(durationMillis = 6800, easing = FastOutSlowInEasing),
                         repeatMode = RepeatMode.Reverse,
                     ),
                     label = "hero_bg_scale",
                 )
                 val bgShiftX by heroTransition.animateFloat(
-                    initialValue = -10f,
-                    targetValue = 10f,
+                    initialValue = -12f,
+                    targetValue = 12f,
                     animationSpec = infiniteRepeatable(
-                        animation = tween(durationMillis = 8500, easing = FastOutSlowInEasing),
+                        animation = tween(durationMillis = 8200, easing = FastOutSlowInEasing),
                         repeatMode = RepeatMode.Reverse,
                     ),
                     label = "hero_bg_shift_x",
@@ -224,19 +233,31 @@ fun HomeScreen(
                     targetValue = 1f,
                     animationSpec = infiniteRepeatable(
                         animation = tween(
-                            durationMillis = if (activeProgress.isRunning) 1600 else 3800,
+                            durationMillis = if (activeProgress.isRunning) 1350 else 3600,
                             easing = LinearEasing,
                         ),
                         repeatMode = RepeatMode.Restart,
                     ),
                     label = "hero_stream_progress",
                 )
-                val pulseScale by heroTransition.animateFloat(
-                    initialValue = 0.85f,
-                    targetValue = 1.35f,
+                val orbitAngle by heroTransition.animateFloat(
+                    initialValue = 0f,
+                    targetValue = 360f,
                     animationSpec = infiniteRepeatable(
                         animation = tween(
-                            durationMillis = if (activeProgress.isRunning) 650 else 1350,
+                            durationMillis = if (activeProgress.isRunning) 1800 else 9000,
+                            easing = LinearEasing,
+                        ),
+                        repeatMode = RepeatMode.Restart,
+                    ),
+                    label = "hero_orbit_angle",
+                )
+                val pulseScale by heroTransition.animateFloat(
+                    initialValue = 0.85f,
+                    targetValue = 1.40f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(
+                            durationMillis = if (activeProgress.isRunning) 600 else 1350,
                             easing = FastOutSlowInEasing,
                         ),
                         repeatMode = RepeatMode.Reverse,
@@ -244,24 +265,65 @@ fun HomeScreen(
                     label = "hero_dot_pulse",
                 )
                 val haloAlpha by heroTransition.animateFloat(
-                    initialValue = 0.14f,
-                    targetValue = if (activeProgress.isRunning) 0.45f else 0.28f,
+                    initialValue = 0.16f,
+                    targetValue = if (activeProgress.isRunning) 0.52f else 0.30f,
                     animationSpec = infiniteRepeatable(
                         animation = tween(
-                            durationMillis = if (activeProgress.isRunning) 900 else 2200,
+                            durationMillis = if (activeProgress.isRunning) 850 else 2100,
                             easing = FastOutSlowInEasing,
                         ),
                         repeatMode = RepeatMode.Reverse,
                     ),
                     label = "hero_gauge_halo",
                 )
+
                 val isSyncingNow = activeProgress.isRunning
+                val isCompletedPhase = activeProgress.phase == BackupPhase.COMPLETED && !isSyncingNow
                 val isAutoActive = prefs.autoBackupEnabled && prefs.isAccountConnected
+
+                // Smooth 100% -> 0% completion reset animation with "Backup Completed" celebration
+                val completionGauge = remember { Animatable(0f) }
+                var showCompletedCelebration by remember { mutableStateOf(false) }
+
+                LaunchedEffect(activeProgress.phase, isSyncingNow) {
+                    if (activeProgress.phase == BackupPhase.COMPLETED && !isSyncingNow) {
+                        showCompletedCelebration = true
+                        completionGauge.snapTo(1f)
+                        delay(1800L)
+                        completionGauge.animateTo(
+                            targetValue = 0f,
+                            animationSpec = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
+                        )
+                    } else if (isSyncingNow) {
+                        showCompletedCelebration = false
+                    } else if (activeProgress.phase == BackupPhase.IDLE || activeProgress.phase == BackupPhase.CANCELLED) {
+                        showCompletedCelebration = false
+                    }
+                }
+
+                val liveRemainingBytes = (
+                    activeProgress.totalBytesPlanned - (activeProgress.totalBytesUploaded + activeProgress.currentFileBytesSent)
+                    ).coerceAtLeast(0L)
+                val liveEta = if (isSyncingNow) {
+                    FormatUtils.formatEta(liveRemainingBytes, activeProgress.bytesPerSecond)
+                } else {
+                    ""
+                }
+
+                val displayedProgress = when {
+                    showCompletedCelebration -> completionGauge.value
+                    isSyncingNow && activeProgress.totalFiles > 0 -> activeProgress.overallProgressFraction
+                    else -> stats.syncedRatio
+                }.coerceIn(0f, 1f)
+                val displayedPct = (displayedProgress * 100f).toInt().coerceIn(0, 100)
+
+                val cyanStreamColor = Color(0xFF60A5FA)
+                val accentColor = if (showCompletedCelebration) Color(0xFF34D399) else GlacierTealBright
 
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(26.dp),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 4.dp),
                 ) {
                     Box(
                         modifier = Modifier
@@ -293,66 +355,94 @@ fun HomeScreen(
                                         colorStops = arrayOf(
                                             0.0f to CobaltDark.copy(alpha = 0.94f),
                                             0.55f to CobaltDark.copy(alpha = 0.72f),
-                                            1.0f to CobaltDark.copy(alpha = 0.18f),
+                                            1.0f to CobaltDark.copy(alpha = 0.16f),
                                         ),
                                     ),
                                 ),
                         )
-                        // Animated flowing sync streams & glowing upload orbs from phone to cloud
+                        // Animated twin curved upload streams, comet orbs & ambient shimmer beam
                         Canvas(modifier = Modifier.fillMaxSize()) {
                             val w = size.width
                             val h = size.height
-                            val start = Offset(w * 0.44f, h * 0.80f)
-                            val ctrl1 = Offset(w * 0.60f, h * 0.72f)
-                            val ctrl2 = Offset(w * 0.64f, h * 0.34f)
-                            val end = Offset(w * 0.84f, h * 0.30f)
 
-                            val path = Path().apply {
-                                moveTo(start.x, start.y)
-                                cubicTo(ctrl1.x, ctrl1.y, ctrl2.x, ctrl2.y, end.x, end.y)
+                            fun drawStream(
+                                start: Offset,
+                                c1: Offset,
+                                c2: Offset,
+                                end: Offset,
+                                color: Color,
+                                phaseOffset: Float,
+                                count: Int,
+                            ) {
+                                val path = Path().apply {
+                                    moveTo(start.x, start.y)
+                                    cubicTo(c1.x, c1.y, c2.x, c2.y, end.x, end.y)
+                                }
+                                drawPath(
+                                    path = path,
+                                    color = color.copy(alpha = if (isSyncingNow) 0.42f else 0.16f),
+                                    style = Stroke(width = 2.6f, cap = StrokeCap.Round),
+                                )
+                                for (i in 0 until count) {
+                                    val t = (streamProgress + phaseOffset + i.toFloat() / count) % 1f
+                                    val inv = 1f - t
+                                    val x = inv * inv * inv * start.x +
+                                        3f * inv * inv * t * c1.x +
+                                        3f * inv * t * t * c2.x +
+                                        t * t * t * end.x
+                                    val y = inv * inv * inv * start.y +
+                                        3f * inv * inv * t * c1.y +
+                                        3f * inv * t * t * c2.y +
+                                        t * t * t * end.y
+                                    val fade = kotlin.math.sin(t * Math.PI).toFloat().coerceIn(0f, 1f)
+                                    drawCircle(
+                                        color = color.copy(alpha = fade * if (isSyncingNow) 0.35f else 0.18f),
+                                        radius = if (isSyncingNow) 14f else 10f,
+                                        center = Offset(x, y),
+                                    )
+                                    drawCircle(
+                                        color = color.copy(alpha = fade * if (isSyncingNow) 0.96f else 0.65f),
+                                        radius = if (isSyncingNow) 6.5f else 4.5f,
+                                        center = Offset(x, y),
+                                    )
+                                    drawCircle(
+                                        color = Color.White.copy(alpha = fade * 0.9f),
+                                        radius = 2.2f,
+                                        center = Offset(x, y),
+                                    )
+                                }
                             }
-                            drawPath(
-                                path = path,
-                                color = GlacierTealBright.copy(alpha = if (isSyncingNow) 0.35f else 0.16f),
-                                style = Stroke(width = 2.5f),
+
+                            drawStream(
+                                start = Offset(w * 0.44f, h * 0.80f),
+                                c1 = Offset(w * 0.60f, h * 0.72f),
+                                c2 = Offset(w * 0.64f, h * 0.34f),
+                                end = Offset(w * 0.84f, h * 0.30f),
+                                color = accentColor,
+                                phaseOffset = 0f,
+                                count = if (isSyncingNow) 5 else 3,
+                            )
+                            drawStream(
+                                start = Offset(w * 0.46f, h * 0.86f),
+                                c1 = Offset(w * 0.68f, h * 0.82f),
+                                c2 = Offset(w * 0.70f, h * 0.46f),
+                                end = Offset(w * 0.87f, h * 0.36f),
+                                color = cyanStreamColor,
+                                phaseOffset = 0.25f,
+                                count = if (isSyncingNow) 4 else 2,
                             )
 
-                            val particleCount = 5
-                            for (i in 0 until particleCount) {
-                                val t = (streamProgress + i.toFloat() / particleCount) % 1f
-                                val inv = 1f - t
-                                val x = inv * inv * inv * start.x +
-                                    3f * inv * inv * t * ctrl1.x +
-                                    3f * inv * t * t * ctrl2.x +
-                                    t * t * t * end.x
-                                val y = inv * inv * inv * start.y +
-                                    3f * inv * inv * t * ctrl1.y +
-                                    3f * inv * t * t * ctrl2.y +
-                                    t * t * t * end.y
-                                val fade = kotlin.math.sin(t * Math.PI).toFloat().coerceIn(0f, 1f)
-                                drawCircle(
-                                    color = GlacierTealBright.copy(alpha = fade * if (isSyncingNow) 0.95f else 0.65f),
-                                    radius = if (isSyncingNow) 7f else 5f,
-                                    center = Offset(x, y),
-                                )
-                                drawCircle(
-                                    color = Color.White.copy(alpha = fade * 0.8f),
-                                    radius = 2.5f,
-                                    center = Offset(x, y),
-                                )
-                            }
-
-                            // Subtle ambient shimmer beam across card
-                            val beamX = (streamProgress * 1.4f - 0.2f) * w
+                            // Ambient diagonal shimmer sweep
+                            val beamX = (streamProgress * 1.5f - 0.25f) * w
                             drawRect(
                                 brush = Brush.horizontalGradient(
                                     colors = listOf(
                                         Color.Transparent,
-                                        Color.White.copy(alpha = if (isSyncingNow) 0.10f else 0.05f),
+                                        Color.White.copy(alpha = if (isSyncingNow) 0.12f else 0.05f),
                                         Color.Transparent,
                                     ),
-                                    startX = beamX - w * 0.18f,
-                                    endX = beamX + w * 0.18f,
+                                    startX = beamX - w * 0.16f,
+                                    endX = beamX + w * 0.16f,
                                 ),
                             )
                         }
@@ -369,10 +459,10 @@ fun HomeScreen(
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Surface(
-                                    color = if (isAutoActive) {
-                                        GlacierTealBright.copy(alpha = 0.24f)
-                                    } else {
-                                        Color.White.copy(alpha = 0.18f)
+                                    color = when {
+                                        showCompletedCelebration -> accentColor.copy(alpha = 0.30f)
+                                        isSyncingNow || isAutoActive -> accentColor.copy(alpha = 0.24f)
+                                        else -> Color.White.copy(alpha = 0.18f)
                                     },
                                     shape = RoundedCornerShape(99.dp),
                                 ) {
@@ -381,36 +471,53 @@ fun HomeScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(8.dp)
-                                                .graphicsLayer {
-                                                    if (isAutoActive || isSyncingNow) {
-                                                        scaleX = pulseScale
-                                                        scaleY = pulseScale
+                                        if (showCompletedCelebration) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.CheckCircle,
+                                                contentDescription = "Backup completed",
+                                                tint = accentColor,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                        } else {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(8.dp)
+                                                    .graphicsLayer {
+                                                        if (isAutoActive || isSyncingNow) {
+                                                            scaleX = pulseScale
+                                                            scaleY = pulseScale
+                                                        }
                                                     }
-                                                }
-                                                .clip(CircleShape)
-                                                .background(
-                                                    if (isAutoActive || isSyncingNow) {
-                                                        GlacierTealBright
-                                                    } else {
-                                                        Color.White.copy(alpha = 0.8f)
-                                                    },
-                                                ),
-                                        )
+                                                    .clip(CircleShape)
+                                                    .background(
+                                                        if (isAutoActive || isSyncingNow) {
+                                                            accentColor
+                                                        } else {
+                                                            Color.White.copy(alpha = 0.8f)
+                                                        },
+                                                    ),
+                                            )
+                                        }
                                         Text(
                                             text = when {
+                                                showCompletedCelebration -> "BACKUP COMPLETED"
                                                 isSyncingNow -> "SYNCING FAST"
                                                 isAutoActive -> stringResource(R.string.hero_badge_auto_on)
                                                 else -> stringResource(R.string.hero_badge_auto_off)
                                             },
-                                            style = MaterialTheme.typography.labelSmall.copy(color = Color.White),
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                color = Color.White,
+                                                fontWeight = FontWeight.SemiBold,
+                                            ),
                                         )
                                     }
                                 }
                                 Text(
-                                    text = stringResource(R.string.hero_title),
+                                    text = if (showCompletedCelebration) {
+                                        "Backup Completed!"
+                                    } else {
+                                        stringResource(R.string.hero_title)
+                                    },
                                     style = MaterialTheme.typography.headlineSmall.copy(
                                         color = Color.White,
                                         fontWeight = FontWeight.Bold,
@@ -418,14 +525,21 @@ fun HomeScreen(
                                     maxLines = 2,
                                 )
                                 Text(
-                                    text = if (stats.totalFiles > 0) {
-                                        "${stats.backedUpFiles} of ${stats.totalFiles} files • ${FormatUtils.formatBytes(stats.backedUpBytes)}"
-                                    } else {
-                                        stringResource(R.string.hero_subtitle)
+                                    text = when {
+                                        showCompletedCelebration -> activeProgress.statusMessage.ifBlank {
+                                            "All files are safely backed up in Google Drive"
+                                        }
+                                        isSyncingNow && activeProgress.totalFiles > 0 -> buildString {
+                                            append("${activeProgress.completedFiles}/${activeProgress.totalFiles}")
+                                            if (liveEta.isNotBlank()) append(" • $liveEta")
+                                            else append(" • ${FormatUtils.formatSpeed(activeProgress.bytesPerSecond)}")
+                                        }
+                                        stats.totalFiles > 0 -> "${stats.backedUpFiles} of ${stats.totalFiles} files • ${FormatUtils.formatBytes(stats.backedUpBytes)}"
+                                        else -> stringResource(R.string.hero_subtitle)
                                     },
                                     style = MaterialTheme.typography.bodySmall.copy(
-                                        color = Color.White.copy(alpha = 0.90f),
-                                        fontFamily = if (stats.totalFiles > 0) JetBrainsMono else MaterialTheme.typography.bodySmall.fontFamily,
+                                        color = Color.White.copy(alpha = 0.92f),
+                                        fontFamily = if (stats.totalFiles > 0 || isSyncingNow) JetBrainsMono else MaterialTheme.typography.bodySmall.fontFamily,
                                     ),
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
@@ -434,32 +548,58 @@ fun HomeScreen(
 
                             Spacer(modifier = Modifier.width(14.dp))
 
-                            val pct = (stats.syncedRatio * 100).toInt()
                             Box(contentAlignment = Alignment.Center) {
                                 // Breathing halo behind the circular gauge
                                 Box(
                                     modifier = Modifier
-                                        .size(96.dp)
+                                        .size(104.dp)
                                         .graphicsLayer {
-                                            scaleX = 0.96f + (haloAlpha * 0.25f)
-                                            scaleY = 0.96f + (haloAlpha * 0.25f)
+                                            scaleX = 0.95f + (haloAlpha * 0.28f)
+                                            scaleY = 0.95f + (haloAlpha * 0.28f)
                                         }
                                         .clip(CircleShape)
                                         .background(
                                             Brush.radialGradient(
                                                 colors = listOf(
-                                                    GlacierTealBright.copy(alpha = haloAlpha),
+                                                    accentColor.copy(alpha = haloAlpha),
                                                     Color.Transparent,
                                                 ),
                                             ),
                                         ),
                                 )
+                                // Rotating orbital arc around the circular gauge
+                                Canvas(modifier = Modifier.size(100.dp)) {
+                                    val strokeW = 2.5.dp.toPx()
+                                    val inset = strokeW / 2f
+                                    drawArc(
+                                        color = accentColor.copy(alpha = if (isSyncingNow) 0.90f else 0.42f),
+                                        startAngle = orbitAngle,
+                                        sweepAngle = if (isSyncingNow) 95f else 60f,
+                                        useCenter = false,
+                                        topLeft = Offset(inset, inset),
+                                        size = Size(size.width - strokeW, size.height - strokeW),
+                                        style = Stroke(width = strokeW, cap = StrokeCap.Round),
+                                    )
+                                    drawArc(
+                                        color = cyanStreamColor.copy(alpha = if (isSyncingNow) 0.65f else 0.28f),
+                                        startAngle = orbitAngle + 180f,
+                                        sweepAngle = 45f,
+                                        useCenter = false,
+                                        topLeft = Offset(inset, inset),
+                                        size = Size(size.width - strokeW, size.height - strokeW),
+                                        style = Stroke(width = strokeW, cap = StrokeCap.Round),
+                                    )
+                                }
                                 CircularHealthGauge(
-                                    progress = stats.syncedRatio,
+                                    progress = displayedProgress,
                                     size = 86.dp,
-                                    progressColor = GlacierTealBright,
-                                    centerLabel = "$pct%",
-                                    centerSublabel = if (isSyncingNow) "LIVE" else "SAFE",
+                                    progressColor = accentColor,
+                                    centerLabel = if (isCompletedPhase && displayedPct == 0) "DONE" else "$displayedPct%",
+                                    centerSublabel = when {
+                                        showCompletedCelebration -> if (displayedPct > 0) "DONE" else "SAFE"
+                                        isSyncingNow -> "LIVE"
+                                        else -> "SAFE"
+                                    },
                                 )
                             }
                         }

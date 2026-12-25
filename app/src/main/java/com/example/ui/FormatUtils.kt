@@ -37,9 +37,9 @@ object FormatUtils {
         if (remainingBytes <= 0L || bytesPerSecond <= 0L) return ""
         val secs = (remainingBytes / bytesPerSecond).coerceAtLeast(1L)
         return when {
-            secs < 60 -> "${secs}s left"
-            secs < 3600 -> "${secs / 60}m ${secs % 60}s left"
-            else -> "${secs / 3600}h ${(secs % 3600) / 60}m left"
+            secs < 60 -> "~${secs}s left"
+            secs < 3600 -> "~${secs / 60}m ${secs % 60}s left"
+            else -> "~${secs / 3600}h ${(secs % 3600) / 60}m left"
         }
     }
 
@@ -65,7 +65,9 @@ object FormatUtils {
         60 -> "Every hour"
         360 -> "Every 6 hours"
         720 -> "Every 12 hours"
-        1440 -> "Daily"
+        1440 -> "Every 24 hours"
+        4320 -> "Every 3 days"
+        10080 -> "Every 7 days"
         else -> "Every $minutes min"
     }
 
